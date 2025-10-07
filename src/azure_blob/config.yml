@@ -1,0 +1,5 @@
+# Azure Blob upload configuration
+container_name: video-keyframes
+folder_prefix: keyframes
+# If connection string not provided here, expect AZURE_STORAGE_CONNECTION_STRING env var
+connection_string: null

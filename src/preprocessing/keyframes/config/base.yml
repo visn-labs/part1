@@ -1,0 +1,12 @@
+# Ported base configuration from v0 (kept YAML-only, no runtime overrides)
+video_path: "REPLACE_ME.mp4"
+output_dir: "output_keyframes"
+resize_scale: 0.8
+frame_step: 10
+min_distance_seconds: 1.0
+force_grayscale: true
+image_extension: jpg
+jpeg_quality: 90
+max_keyframes: 0
+progress_bar: true
+verbose: true

@@ -1,0 +1,8 @@
+# Stage 2 (texture confirmation) configuration
+lbp:
+  radius: 1
+  points: 8
+mog_texture:
+  history: 500
+  varThreshold: 64.0
+  detectShadows: true

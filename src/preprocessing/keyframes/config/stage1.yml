@@ -1,0 +1,9 @@
+# Stage 1 (fast motion filter) configuration
+low_motion_threshold: 5000
+high_motion_threshold: 10000
+mog_color:
+  history: 180
+  varThreshold: 64.0
+  detectShadows: true
+apply_morphology: true
+morph_kernel_size: 3

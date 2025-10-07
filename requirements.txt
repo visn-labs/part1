@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+opencv-python
+numpy
+torch
+torchvision
+transformers
+Pillow
+tqdm
+azure-storage-blob
+pyyaml

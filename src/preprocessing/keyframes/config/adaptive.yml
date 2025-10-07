@@ -1,0 +1,7 @@
+# Adaptive threshold tuning (extracted from base.yml)
+adaptive_enabled: true
+adaptive_window_size: 300
+adaptive_min_history: 600
+adaptive_k_low: 1.0
+adaptive_k_high: 3.0
+adaptive_smooth_factor: 0.8

@@ -1,0 +1,4 @@
+# Debug / diagnostics options
+save_debug_masks: false
+mask_output_dir: "hybrid_keyframes/masks"
+log_level: INFO
