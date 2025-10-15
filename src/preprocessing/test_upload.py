@@ -1,8 +1,8 @@
 """Manual test script for end-to-end preprocessing upload.
 
 Usage (Windows CMD):
-  set AZURE_STORAGE_CONNECTION_STRING=...your conn str...
-  python -m preprocessing.test_upload --video path\to\video.mp4 --video-id demo123
+    set AZURE_STORAGE_CONNECTION_STRING=...your conn str...
+    python -m src.preprocessing.test_upload --video path\to\video.mp4 --video-id demo123
 
 Steps:
  1. Extract keyframes (hybrid pipeline)
@@ -19,7 +19,7 @@ from typing import List, Dict, Any
 # Local imports
 from .keyframes import extract_keyframes
 from .embeddings import generate_clip_embeddings
-import azure_blob.uploader as _uploader
+from ..azure_blob import uploader as _uploader
 
 
 def _infer_video_id(video_path: str) -> str:
@@ -30,7 +30,8 @@ def main():
     parser = argparse.ArgumentParser(description="E2E preprocessing upload test")
     parser.add_argument('--video', required=True, help='Path to MP4 video file')
     parser.add_argument('--video-id', required=False, help='Explicit video id (default: derived from filename)')
-    parser.add_argument('--camera-id', required=False, help='Optional camera id')
+    parser.add_argument('--cluster-id', required=True, help='Cluster identifier (folder grouping cameras)')
+    parser.add_argument('--camera-id', required=True, help='Camera identifier inside the cluster')
     parser.add_argument('--config-keyframes', required=False, help='Optional keyframe config directory override')
     parser.add_argument('--config-embeddings', required=False, help='Optional embeddings config path (YAML)')
     parser.add_argument('--config-blob', required=False, help='Optional blob config path (YAML)')
@@ -63,7 +64,14 @@ def main():
 
     # 3. Upload images separately
     print('[STEP 3] Uploading images...')
-    img_res = _uploader.upload_keyframe_images(embeddings, video_id, config_path=args.config_blob, upload_images=not args.dry_run)
+    img_res = _uploader.upload_keyframe_images(
+        embeddings,
+        video_id,
+        cluster_id=args.cluster_id,
+        camera_id=args.camera_id,
+        config_path=args.config_blob,
+        upload_images=not args.dry_run,
+    )
     print(f"[INFO] Uploaded {img_res['count']} images (bytes={img_res['total_image_bytes']})")
 
     # Map image ids back into embeddings by timestamp (best-effort)
@@ -92,7 +100,14 @@ def main():
 
     # 4. Upload metadata JSON
     print('[STEP 4] Uploading metadata JSON...')
-    meta_res = _uploader.upload_keyframe_metadata(enriched, video_id, camera_id=args.camera_id, extra_metadata={'test_script': True}, config_path=args.config_blob)
+    meta_res = _uploader.upload_keyframe_metadata(
+        enriched,
+        video_id,
+        cluster_id=args.cluster_id,
+        camera_id=args.camera_id,
+        extra_metadata={'test_script': True},
+        image_upload_result=img_res,
+    )
     print('[RESULT]')
     print(json.dumps({
         'image_upload': img_res,

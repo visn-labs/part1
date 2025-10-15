@@ -8,7 +8,7 @@ Comprehensive preprocessing & semantic enrichment pipeline for video intelligenc
 video.mp4 --> Keyframe Extraction (Hybrid Pipeline) --> Keyframes (.jpg)
           \                                                |
            \--> Embeddings (CLIP) -------------------------+--> Image Upload (Azure Blob)
-                                                            --> Metadata/Embeddings JSON Upload
+                                                            --> Metadata API Post (Render backend)
 API (FastAPI) --------------------------------------------------------------^
 ```
 
@@ -17,9 +17,9 @@ API (FastAPI) --------------------------------------------------------------^
 |--------|------|----------------|
 | Keyframe Pipeline | `src/preprocessing/keyframes` | Two-stage hybrid motion+texture extraction with adaptive thresholds and LBP texture filtering. |
 | Embeddings | `src/preprocessing/embeddings` | CLIP model based image embedding generation (normalized vectors). |
-| Azure Blob Upload | `src/azure_blob` | Separate upload flows for images vs metadata bundle. |
-| API Router | `src/preprocessing/router.py` | Exposes `/preprocessing/*` endpoints for keyframes, embeddings, upload. |
-| Test Script | `src/preprocessing/test_upload.py` | Manual end-to-end verification CLI (extract → embed → upload). |
+| Azure Blob Upload | `src/azure_blob` | Handles keyframe image uploads and posts consolidated metadata to the Render backend. |
+| API Router | `src/preprocessing/router.py` | Exposes `/preprocessing/*` endpoints, auto-runs preprocessing on demand, and orchestrates uploads + metadata post. |
+| Test Script | `src/preprocessing/test_upload.py` | Manual end-to-end verification CLI (extract → embed → upload/post). |
 
 ---
 ## Configuration Philosophy
@@ -77,29 +77,52 @@ Performance optimizations:
 - Metadata per keyframe: `embedding_model`, `embedding_dim`
 
 ---
-## Upload Layer (Azure Blob)
-Two explicit public functions:
-- `upload_keyframe_images()` → uploads JPEGs only, assigns UUID ids, returns list with blob names & sizes.
-- `upload_keyframe_metadata()` → uploads a JSON bundle containing embeddings, keyframe ids, image references, counts, processing metadata.
-- `upload_keyframe_bundle()` → backward-compatible single call (internally invokes the two-step sequence).
+## Upload Layer & Metadata Post
+Public helper functions:
+- `upload_keyframe_images()` → uploads raw images to `/<container>/<prefix>/<cluster>/<camera>/keyframes/<uuid>.ext` on Azure Blob Storage.
+- `upload_keyframe_metadata()` → aggregates all keyframe metadata for the request and posts a single JSON payload to `https://insights-backend-p32b.onrender.com/api/videos` (endpoint overridable via `VIDEO_METADATA_ENDPOINT`).
+- `upload_keyframe_bundle()` → convenience wrapper that first uploads images, then posts metadata, returning both responses.
+- `flush_cluster()` / `flush_camera()` / `delete_keyframe_assets()` → lifecycle helpers for removing previously uploaded Azure assets.
 
-Bundle schema (excerpt):
+Azure layout (images only):
+```
+<container>
+└── <cluster-id>
+         └── <camera-id>
+                  └── keyframes/
+                           ├── <keyframe-uuid>.jpg
+                           └── ...
+```
+
+Metadata payload structure (POST body):
 ```json
 {
-  "schema_version": "1.0.0",
-  "video": {"id": "...", "camera_id": "..."},
-  "processing": {"processed_at": "...Z", "pipeline": "hybrid_motion_texture_v1", "embedding_model": "...", "embedding_dim": 512},
-  "counts": {"keyframes": 42, "image_bytes": 1234567},
-  "config_fingerprint": {"adaptive": true, "container": "video-keyframes", "folder_prefix": "keyframes"},
-  "keyframes": [
-    {"id": "uuid", "timestamp": 4.32, "stage": "texture", "embedding": [...], "image": {"blob_name": "...", "size_bytes": 54321}}
-  ],
-  "extra": {"...": "..."}
+   "videoId": "<video_id>",
+   "clusterId": "<cluster_id>",
+   "camId": "<camera_id>",
+   "images": {
+      "uploaded": true,
+      "count": 4,
+      "totalBytes": 123456,
+      "keyFrames": [
+         {
+            "id": "<uuid>",
+            "blobName": "keyframes/<uuid>.jpg",
+            "timestamp": 12.34,
+            "capturedAt": "2025-10-15T04:51:10Z",
+            "embeddings": [0.1, 0.2, ...],
+            "objectsDetected": ["person"],
+            "lighting": "bright",
+            "events": ["entry"],
+            "crowdDensity": "medium",
+            "crowdBehaviour": "calm"
+         }
+      ]
+   }
 }
 ```
 
-Error resilience:
-- Missing or invalid connection string triggers explicit guidance (distinguishes portal URL vs real connection string).
+If the Render service returns an error, the response body is surfaced in the exception for easier debugging.
 
 ---
 ## FastAPI Endpoints
@@ -107,18 +130,39 @@ Error resilience:
 |----------|--------|---------|
 | `/preprocessing/keyframes` | POST | Run hybrid extraction for a local video path. |
 | `/preprocessing/embeddings` | POST | Generate embeddings for previously extracted keyframes. |
-| `/preprocessing/upload` | POST | (Legacy) Single call upload (images + metadata). |
+| `/preprocessing/upload` | POST | Ensures preprocessing is available, uploads images to Azure, and posts aggregated metadata to the Render backend. |
+| `/preprocessing/storage/clusters/{cluster_id}` | DELETE | Remove all keyframes + JSON for a cluster. |
+| `/preprocessing/storage/clusters/{cluster_id}/cameras/{camera_id}` | DELETE | Remove assets for a specific camera. |
+| `/preprocessing/storage/clusters/{cluster_id}/cameras/{camera_id}/keyframes/{keyframe_id}` | DELETE | Remove a single keyframe image + JSON by id. |
+
+Upload requests now only require identifiers:
+```json
+POST /preprocessing/upload
+{
+   "video_id": "C:/videos/siteA_cam01.mp4",
+   "cluster_id": "siteA",
+   "camera_id": "cam01"
+}
+```
+If preprocessing artefacts are missing, the service extracts keyframes and embeddings automatically before uploading and posting metadata.
+
+### Running the API locally
+```cmd
+cd project_insights_v1
+uvicorn src.main:app --host 0.0.0.0 --port 8000 --reload
+```
+The `src.main` module registers the preprocessing router and exposes a `/health` readiness endpoint.
 
 Future enhancement: expose separate image + metadata upload endpoints once client workflow stabilizes.
 
 ---
 ## Manual End-to-End Test Script
-`python -m preprocessing.test_upload --video path/to/video.mp4 --video-id my_id`
+`python -m src.preprocessing.test_upload --video path/to/video.mp4 --video-id my_id --cluster-id siteA --camera-id cam01`
 Steps executed:
 1. Extract keyframes
 2. Generate embeddings
-3. Upload images (assign ids)
-4. Upload metadata JSON
+3. Upload images to Azure (assign ids)
+4. Post metadata bundle to Render backend
 
 Flags: `--dry-run`, `--limit`, `--config-keyframes`, `--config-embeddings`, `--config-blob`.
 
@@ -135,6 +179,7 @@ Flags: `--dry-run`, `--limit`, `--config-keyframes`, `--config-embeddings`, `--c
 ## Operational Notes
 Environment variables commonly used:
 - `AZURE_STORAGE_CONNECTION_STRING` (if not populated in YAML)
+- `VIDEO_METADATA_ENDPOINT` (override default Render API URL for metadata posts)
 - `HF_HUB_DISABLE_SYMLINKS_WARNING=1` (optional on Windows to silence cache warnings)
 
 Hardware considerations:
@@ -158,17 +203,10 @@ Hardware considerations:
 ## Quick Start (Development)
 ```
 # (Windows CMD example)
-python -m preprocessing.test_upload --video sample.mp4 --video-id sample01 --dry-run
+python -m src.preprocessing.test_upload --video sample.mp4 --video-id sample01 --dry-run
 
 # With actual upload
 set AZURE_STORAGE_CONNECTION_STRING=DefaultEndpointsProtocol=...;AccountName=...;AccountKey=...;EndpointSuffix=core.windows.net
-python -m preprocessing.test_upload --video sample.mp4 --video-id sample01
+set VIDEO_METADATA_ENDPOINT=https://insights-backend-p32b.onrender.com/api/videos
+python -m src.preprocessing.test_upload --video sample.mp4 --video-id sample01
 ```
-
----
-## License / Usage
-Internal project (license section placeholder). Add license details before external distribution.
-
----
-## Contact
-For architecture or pipeline questions: open an issue or contact the engineering team lead.

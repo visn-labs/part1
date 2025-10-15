@@ -9,3 +9,5 @@ Pillow
 tqdm
 azure-storage-blob
 pyyaml
+pytest
+requests
