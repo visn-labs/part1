@@ -99,6 +99,33 @@ def test_upload_keyframe_images_path(tmp_path: pathlib.Path, dummy_config, patch
     assert upload_call['overwrite'] is True
 
 
+def test_upload_keyframe_images_buffer(dummy_config, patch_client):
+    sample_bytes = b"\xff\xd8\xff\xd9"
+
+    res = uploader.upload_keyframe_images(
+        keyframes=[{
+            'buffer': sample_bytes,
+            'timestamp': 2.5,
+            'content_type': 'image/png',
+            'stage': 'primary',
+        }],
+        video_id="vid-456",
+        cluster_id="cluster_b",
+        camera_id="cam-8",
+        config_path=str(dummy_config),
+    )
+
+    assert res['count'] == 1
+    rec = res['keyframes'][0]
+    assert rec['timestamp'] == 2.5
+    assert rec['content_type'] == 'image/png'
+    assert rec['stage'] == 'primary'
+    assert rec['blob_name'].startswith("datasets/cluster_b/cam-8/keyframes/")
+    uploaded = patch_client.upload_calls[-1]
+    assert uploaded['content_settings'].content_type == 'image/png'
+    assert uploaded['data'] == sample_bytes
+
+
 def test_upload_keyframe_metadata_posts_payload(monkeypatch):
     metadata = [
         {
@@ -161,8 +188,41 @@ def test_upload_keyframe_metadata_posts_payload(monkeypatch):
     assert payload['images']['keyFrames'][0]['blobName'] == 'datasets/cluster/cam/keyframes/kf1.jpg'
     assert payload['images']['keyFrames'][0]['timestamp'] == 0.0
     assert payload['images']['keyFrames'][0]['embeddings'] == [0.1, 0.2]
+    assert 'score' in payload['images']['keyFrames'][0]
     # extra metadata should surface under metadata key
     assert payload['metadata'] == {'source': 'unit-test'}
+
+
+def test_upload_keyframe_metadata_timeout(monkeypatch):
+    metadata = [
+        {
+            'id': 'kf1',
+            'timestamp': 0.0,
+            'embedding': [0.1],
+            'embedding_model': 'clip',
+            'embedding_dim': 1,
+            'image': {'blob_name': 'datasets/cluster/cam/keyframes/kf1.jpg', 'size_bytes': 10},
+        }
+    ]
+
+    from requests.exceptions import Timeout
+
+    def fake_post(*_args, **_kwargs):
+        raise Timeout('timed out')
+
+    monkeypatch.setattr(uploader.requests, "post", fake_post)
+
+    with pytest.raises(uploader.MetadataUploadTimeout) as excinfo:
+        uploader.upload_keyframe_metadata(
+            metadata,
+            video_id="vid-123",
+            cluster_id="cluster",
+            camera_id="cam",
+            timeout=1,
+        )
+
+    assert excinfo.value.timeout == 1
+    assert excinfo.value.attempted_count == 1
 
 
 def test_delete_keyframe_assets_targets_expected_blobs(dummy_config, patch_client):

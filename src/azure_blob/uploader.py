@@ -5,6 +5,20 @@ import os, json, datetime, uuid, mimetypes, pathlib
 from typing import List, Dict, Any, Tuple, Iterable, Optional
 import yaml
 import requests
+
+
+class MetadataUploadTimeout(RuntimeError):
+    """Raised when posting keyframe metadata exceeds the configured timeout."""
+
+    def __init__(self, endpoint: str, timeout: float | int, attempted_count: int):
+        message = (
+            f"Metadata upload to {endpoint} timed out after {timeout}s "
+            f"while posting {attempted_count} keyframes"
+        )
+        super().__init__(message)
+        self.endpoint = endpoint
+        self.timeout = timeout
+        self.attempted_count = attempted_count
 from azure.storage.blob import BlobServiceClient, ContentSettings
 
 def load_blob_config(path: str) -> Dict[str, Any]:
@@ -118,7 +132,8 @@ def upload_keyframe_images(
 ) -> Dict[str, Any]:
     """Upload raw keyframe image files to Azure Blob under <prefix>/<cluster>/<camera>/keyframes/.
 
-    Each input keyframe dict should contain at minimum 'file' (local path) and optionally 'timestamp'.
+    Each input keyframe dict should contain at minimum 'buffer' (bytes-like) and optionally 'timestamp'.
+    A legacy 'file' entry (local path) is still supported for backward compatibility, but no longer required.
     Returns structure containing generated keyframe ids and blob metadata.
     """
     if not keyframes:
@@ -149,6 +164,9 @@ def upload_keyframe_images(
             continue
         kf_id = uuid.uuid4().hex
         ext_source = kf.get('extension') or (pathlib.Path(local_path).suffix if local_path else None)
+        if (not ext_source or not str(ext_source).strip()) and kf.get('content_type'):
+            guessed = mimetypes.guess_extension(str(kf['content_type']).split(';')[0])
+            ext_source = guessed or ext_source
         ext = (ext_source or '.jpg')
         if not ext.startswith('.'):
             ext = f".{ext}"
@@ -186,6 +204,7 @@ def upload_keyframe_images(
             'cluster_id': cluster_segment,
             'camera_id': camera_segment,
             'content_type': content_type,
+            'stage': kf.get('stage'),
         })
 
     return {
@@ -241,6 +260,7 @@ def upload_keyframe_metadata(
     *,
     image_upload_result: Dict[str, Any] | None = None,
     metadata_endpoint: str | None = None,
+    timeout: float | int | None = None,
 ) -> Dict[str, Any]:
     """Post aggregated per-video keyframe metadata to the external insights API."""
     if not keyframe_embeddings:
@@ -283,6 +303,7 @@ def upload_keyframe_metadata(
             "embeddingModel": kf.get('embedding_model'),
             "embeddingDim": kf.get('embedding_dim') or len(kf.get('embedding', []) or []),
             "stage": kf.get('stage'),
+            "score": kf.get('score'),
             "objectsDetected": kf.get('objects') or defaults.get('objects'),
             "lighting": kf.get('lighting') or defaults.get('lighting'),
             "anomalies": kf.get('anomalies') or defaults.get('anomalies'),
@@ -314,7 +335,11 @@ def upload_keyframe_metadata(
     if extra_meta_dict:
         payload["metadata"] = extra_meta_dict
 
-    response = requests.post(endpoint, json=payload, timeout=120)
+    effective_timeout: float | int = timeout if timeout is not None else 120
+    try:
+        response = requests.post(endpoint, json=payload, timeout=effective_timeout)
+    except requests.exceptions.Timeout as exc:
+        raise MetadataUploadTimeout(endpoint, effective_timeout, len(keyframes_payload)) from exc
     try:
         response.raise_for_status()
     except Exception as exc:
@@ -347,6 +372,7 @@ def upload_keyframe_bundle(
     extra_metadata: Dict[str, Any] | None = None,
     config_path: str | None = None,
     upload_images: bool = True,
+    metadata_timeout: float | int | None = None,
 ) -> Dict[str, Any]:
     """Backward-compatible single-call convenience.
 
@@ -380,14 +406,15 @@ def upload_keyframe_bundle(
         enriched.append({
             'id': match['id'],
             'timestamp': kf.get('timestamp'),
-            'stage': 'texture' if 'texture' in str(kf.get('file','')) else 'color',
+            'stage': kf.get('stage') or match.get('stage'),
             'embedding': kf.get('embedding'),
             'embedding_model': kf.get('embedding_model'),
-            'embedding_dim': len(kf.get('embedding', []) or []),
+            'embedding_dim': kf.get('embedding_dim') or len(kf.get('embedding', []) or []),
+            'score': kf.get('score'),
             'image': {
                 'blob_name': match.get('blob_name'),
                 'size_bytes': match.get('size_bytes'),
-                'content_type': match.get('content_type'),
+                'content_type': match.get('content_type') or kf.get('content_type'),
             },
         })
 
@@ -399,6 +426,7 @@ def upload_keyframe_bundle(
         camera_id=camera_id,
         extra_metadata=extra_metadata,
         image_upload_result=image_res,
+        timeout=metadata_timeout,
     )
 
     return {

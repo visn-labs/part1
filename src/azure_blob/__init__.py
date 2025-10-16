@@ -5,6 +5,7 @@ from .uploader import (
 	flush_cluster,
 	flush_camera,
 	delete_keyframe_assets,
+	MetadataUploadTimeout,
 )
 
 __all__ = [
@@ -14,4 +15,5 @@ __all__ = [
 	'flush_cluster',
 	'flush_camera',
 	'delete_keyframe_assets',
+	'MetadataUploadTimeout',
 ]

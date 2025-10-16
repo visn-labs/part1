@@ -9,12 +9,14 @@ Features:
 """
 from __future__ import annotations
 import os, pathlib, time
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 import cv2
+import numpy as np
 
 from .adaptive_threshold import AdaptiveThresholdManager
 from .stages.stage1 import Stage1Motion
 from .stages.stage2 import Stage2Texture
+from ..scoring import compute_video_score, DEFAULT_CALIBRATION
 
 from typing import Iterable, TypeVar, Any as _Any
 T_iter = TypeVar('T_iter')
@@ -47,21 +49,25 @@ def load_hybrid_settings(config_dir: str) -> Dict[str, Any]:
     return merged
 
 
-def ensure_dir(p: str):
-    os.makedirs(p, exist_ok=True)
-
-
-def save_keyframe(frame, cfg: Dict[str, Any], timestamp: float, label: str, mask=None) -> str | None:
-    out_dir = cfg['output_dir']
-    ensure_dir(out_dir)
-    ms = int(timestamp * 1000)
-    fname = f"kf_{ms}_{label}.jpg"
-    path = os.path.join(out_dir, fname)
-    ok = cv2.imwrite(path, frame, [cv2.IMWRITE_JPEG_QUALITY, cfg.get('jpeg_quality', 90)])
-    if ok and cfg.get('save_debug_masks') and mask is not None:
-        mask_name = f"mask_{ms}_{label}.png"
-        cv2.imwrite(os.path.join(cfg['mask_output_dir'], mask_name), mask)
-    return path if ok else None
+def _encode_keyframe(
+    frame: np.ndarray,
+    cfg: Dict[str, Any],
+    timestamp: float,
+    label: str,
+    frame_index: int,
+) -> Optional[Dict[str, Any]]:
+    quality = int(cfg.get('jpeg_quality', 90))
+    success, encoded = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if not success:
+        return None
+    return {
+        'timestamp': timestamp,
+        'buffer': encoded.tobytes(),
+        'content_type': 'image/jpeg',
+        'extension': '.jpg',
+        'stage': label,
+        'frame_index': frame_index,
+    }
 
 
 class HybridPipeline:
@@ -83,6 +89,9 @@ class HybridPipeline:
             default_high=cfg.get('high_motion_threshold', 10000),
             smooth_factor=_g('smooth_factor', 0.0)
         )
+        self.frame_metrics: List[Dict[str, float]] = []
+        self.score_summary: Dict[str, Any] | None = None
+        self._calibration = float(cfg.get('scoring_calibration', DEFAULT_CALIBRATION))
 
     def run(self) -> List[Dict[str, Any]]:
         cfg = self.cfg
@@ -94,12 +103,7 @@ class HybridPipeline:
             raise ValueError('output_dir not defined in config')
         vid = pathlib.Path(video_path).stem.replace(' ', '_')
         per_video_out = os.path.join(base_out, vid)
-        ensure_dir(per_video_out)
-        if cfg.get('save_debug_masks'):
-            mask_base = cfg.get('mask_output_dir', 'hybrid_keyframes/masks')
-            per_video_mask = os.path.join(mask_base, vid)
-            ensure_dir(per_video_mask)
-            cfg['mask_output_dir'] = per_video_mask
+        # Preserve value for downstream consumers expecting this field, but avoid disk writes.
         cfg['output_dir'] = per_video_out
 
         cap = cv2.VideoCapture(video_path)
@@ -136,14 +140,21 @@ class HybridPipeline:
             else:
                 low_thr = cfg.get('low_motion_threshold', 5000)
                 high_thr = cfg.get('high_motion_threshold', 10000)
+            timestamp = frame_index / fps
+            self.frame_metrics.append({
+                'timestamp': float(timestamp),
+                'motion': float(motion1),
+                'adaptive_low': float(low_thr),
+                'adaptive_high': float(high_thr),
+                'frame_index': int(frame_index),
+            })
             if motion1 <= low_thr:
                 continue
-            timestamp = frame_index / fps
             if motion1 >= high_thr:
                 if frame_index - last_saved_frame >= min_dist_frames:
-                    p = save_keyframe(frame, cfg, timestamp, 'color', mask1 if cfg.get('save_debug_masks') else None)
-                    if p:
-                        results.append({'timestamp': timestamp, 'file': p})
+                    record = _encode_keyframe(frame, cfg, timestamp, 'color', frame_index)
+                    if record:
+                        results.append(record)
                         last_saved_frame = frame_index
                         saved_count += 1
                         if cfg.get('max_keyframes') and saved_count >= cfg['max_keyframes']:
@@ -151,9 +162,9 @@ class HybridPipeline:
                 continue
             motion2, mask2, _ = self.stage2.process(frame_gray)
             if motion2 >= high_thr and frame_index - last_saved_frame >= min_dist_frames:
-                p = save_keyframe(frame, cfg, timestamp, 'texture', mask2 if cfg.get('save_debug_masks') else None)
-                if p:
-                    results.append({'timestamp': timestamp, 'file': p})
+                record = _encode_keyframe(frame, cfg, timestamp, 'texture', frame_index)
+                if record:
+                    results.append(record)
                     last_saved_frame = frame_index
                     saved_count += 1
                     if cfg.get('max_keyframes') and saved_count >= cfg['max_keyframes']:
@@ -161,6 +172,7 @@ class HybridPipeline:
 
         cap.release()
         elapsed = time.time() - start
+        self.score_summary = compute_video_score(self.frame_metrics, calibration=self._calibration)
         if cfg.get('verbose', True):
             print(f"Hybrid pipeline finished for {vid}: {len(results)} keyframes in {elapsed:.2f}s")
         return results

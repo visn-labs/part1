@@ -88,13 +88,14 @@ def main():
         enriched.append({
             'id': match['id'],
             'timestamp': rec['timestamp'],
-            'stage': 'texture' if 'texture' in rec.get('file','') else 'color',
+            'stage': rec.get('stage') or match.get('stage'),
             'embedding': rec['embedding'],
             'embedding_model': rec.get('embedding_model'),
             'embedding_dim': rec.get('embedding_dim'),
             'image': {
                 'blob_name': match.get('blob_name'),
                 'size_bytes': match.get('size_bytes'),
+                'content_type': match.get('content_type'),
             }
         })
 

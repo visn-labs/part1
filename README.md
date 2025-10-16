@@ -5,7 +5,7 @@ Comprehensive preprocessing & semantic enrichment pipeline for video intelligenc
 ---
 ## High-Level Architecture
 ```
-video.mp4 --> Keyframe Extraction (Hybrid Pipeline) --> Keyframes (.jpg)
+video.mp4 --> Keyframe Extraction (Hybrid Pipeline) --> Keyframes (in-memory JPEG buffers)
           \                                                |
            \--> Embeddings (CLIP) -------------------------+--> Image Upload (Azure Blob)
                                                             --> Metadata API Post (Render backend)
@@ -15,10 +15,11 @@ API (FastAPI) --------------------------------------------------------------^
 ### Core Modules
 | Module | Path | Responsibility |
 |--------|------|----------------|
-| Keyframe Pipeline | `src/preprocessing/keyframes` | Two-stage hybrid motion+texture extraction with adaptive thresholds and LBP texture filtering. |
+| Keyframe Pipeline | `src/preprocessing/keyframes` | Two-stage hybrid motion+texture extraction with adaptive thresholds and LBP texture filtering. Emits JPEG byte buffers ready for upload (no temp files). |
 | Embeddings | `src/preprocessing/embeddings` | CLIP model based image embedding generation (normalized vectors). |
 | Azure Blob Upload | `src/azure_blob` | Handles keyframe image uploads and posts consolidated metadata to the Render backend. |
 | API Router | `src/preprocessing/router.py` | Exposes `/preprocessing/*` endpoints, auto-runs preprocessing on demand, and orchestrates uploads + metadata post. |
+| Scoring | `src/preprocessing/scoring.py` | Aggregates per-frame motion metrics into normalized 1–100 “video richness” scores. |
 | Test Script | `src/preprocessing/test_upload.py` | Manual end-to-end verification CLI (extract → embed → upload/post). |
 
 ---
@@ -79,7 +80,7 @@ Performance optimizations:
 ---
 ## Upload Layer & Metadata Post
 Public helper functions:
-- `upload_keyframe_images()` → uploads raw images to `/<container>/<prefix>/<cluster>/<camera>/keyframes/<uuid>.ext` on Azure Blob Storage.
+- `upload_keyframe_images()` → uploads raw images to `/<container>/<prefix>/<cluster>/<camera>/keyframes/<uuid>.ext` on Azure Blob Storage. Accepts in-memory buffers (preferred) and gracefully falls back to legacy file paths when present.
 - `upload_keyframe_metadata()` → aggregates all keyframe metadata for the request and posts a single JSON payload to `https://insights-backend-p32b.onrender.com/api/videos` (endpoint overridable via `VIDEO_METADATA_ENDPOINT`).
 - `upload_keyframe_bundle()` → convenience wrapper that first uploads images, then posts metadata, returning both responses.
 - `flush_cluster()` / `flush_camera()` / `delete_keyframe_assets()` → lifecycle helpers for removing previously uploaded Azure assets.
@@ -111,6 +112,7 @@ Metadata payload structure (POST body):
             "timestamp": 12.34,
             "capturedAt": "2025-10-15T04:51:10Z",
             "embeddings": [0.1, 0.2, ...],
+            "score": 74.2,
             "objectsDetected": ["person"],
             "lighting": "bright",
             "events": ["entry"],
@@ -122,6 +124,28 @@ Metadata payload structure (POST body):
 }
 ```
 
+### Video Scoring Workflow
+
+Every video processed by the hybrid pipeline now records per-frame motion statistics that feed a normalized richness score:
+
+1. **Real-time collection** – each analysed frame pushes a record containing the Stage‑1 motion score and the adaptive high threshold into an in-memory series.
+2. **Anomaly detection** – frames where `motion > adaptive_high` register an occurrence; their intensity is logged as `log(motion - adaptive_high)` to avoid extreme spikes dominating the outcome.
+3. **Score synthesis** – once the video finishes processing, the pipeline aggregates:
+   - `occurrences` (total anomaly frames)
+   - `sum_intensities`
+   - `average_motion`
+   - `raw_score = sum_intensities * occurrences * log(average_motion)`
+4. **Normalization** – the raw score is divided by a configurable calibration constant (default `5000.0`) and scaled to a 1–100 range. Results are clamped to stay within bounds.
+
+The normalized score is stamped onto every keyframe metadata record (`"score"`) during the upload sequence and cached alongside the preprocessing artefacts.
+
+#### Accessing scores
+
+- Every keyframe posted to the insights metadata API now contains a `score` computed from the frame-level anomaly intensity.
+- Aggregated statistics remain available inside the preprocessing cache for internal use (e.g., logging), but no public endpoint is exposed.
+
+If you need to tune how quickly scores saturate, override `scoring_calibration` in the keyframe YAML profile.
+
 If the Render service returns an error, the response body is surfaced in the exception for easier debugging.
 
 ---
@@ -130,7 +154,7 @@ If the Render service returns an error, the response body is surfaced in the exc
 |----------|--------|---------|
 | `/preprocessing/keyframes` | POST | Run hybrid extraction for a local video path. |
 | `/preprocessing/embeddings` | POST | Generate embeddings for previously extracted keyframes. |
-| `/preprocessing/upload` | POST | Ensures preprocessing is available, uploads images to Azure, and posts aggregated metadata to the Render backend. |
+| `/preprocessing/upload` | POST | Ensures preprocessing is available, uploads images to Azure, and posts aggregated metadata to the Render backend. Optional `metadata_timeout` overrides the default 120s metadata POST timeout. |
 | `/preprocessing/storage/clusters/{cluster_id}` | DELETE | Remove all keyframes + JSON for a cluster. |
 | `/preprocessing/storage/clusters/{cluster_id}/cameras/{camera_id}` | DELETE | Remove assets for a specific camera. |
 | `/preprocessing/storage/clusters/{cluster_id}/cameras/{camera_id}/keyframes/{keyframe_id}` | DELETE | Remove a single keyframe image + JSON by id. |
@@ -141,10 +165,13 @@ POST /preprocessing/upload
 {
    "video_id": "C:/videos/siteA_cam01.mp4",
    "cluster_id": "siteA",
-   "camera_id": "cam01"
+   "camera_id": "cam01",
+   "metadata_timeout": 90
 }
 ```
 If preprocessing artefacts are missing, the service extracts keyframes and embeddings automatically before uploading and posting metadata.
+
+Timeouts when posting metadata to the Render backend surface as HTTP 504 responses rather than server crashes, allowing clients to retry or handle partial success gracefully.
 
 ### Running the API locally
 ```cmd
@@ -159,7 +186,7 @@ Future enhancement: expose separate image + metadata upload endpoints once clien
 ## Manual End-to-End Test Script
 `python -m src.preprocessing.test_upload --video path/to/video.mp4 --video-id my_id --cluster-id siteA --camera-id cam01`
 Steps executed:
-1. Extract keyframes
+1. Extract keyframes (buffers retained in memory, not saved to disk)
 2. Generate embeddings
 3. Upload images to Azure (assign ids)
 4. Post metadata bundle to Render backend

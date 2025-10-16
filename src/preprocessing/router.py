@@ -9,12 +9,15 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .keyframes import extract_keyframes
+from .keyframes.extract import get_pipeline_context
 from .embeddings import generate_clip_embeddings
+from .scoring import compute_video_score, DEFAULT_CALIBRATION
 from ..azure_blob import (
     upload_keyframe_bundle,
     flush_cluster,
     flush_camera,
     delete_keyframe_assets,
+    MetadataUploadTimeout,
 )
 
 router = APIRouter(prefix="/preprocessing", tags=["preprocessing"])
@@ -35,6 +38,10 @@ def _store_record(video_id: str, video_path: str) -> ProcessingRecord:
         'video_path': video_path,
         'keyframes': None,
         'embeddings': None,
+        'frame_metrics': None,
+        'score_summary': None,
+        'video_score': None,
+        'frame_scores': None,
     })
     record['video_path'] = video_path
     _PROCESSING_ALIASES[video_path] = video_id
@@ -47,11 +54,75 @@ def _resolve_video_id(video_identifier: str) -> Optional[str]:
     return _PROCESSING_ALIASES.get(video_identifier)
 
 
+def _merge_pipeline_context(record: ProcessingRecord, video_path: str) -> None:
+    context = get_pipeline_context(video_path)
+    if not context:
+        return
+    metrics = context.get('frame_metrics')
+    if metrics:
+        record['frame_metrics'] = metrics
+    summary = context.get('score_summary')
+    if summary:
+        record['score_summary'] = summary
+        record['video_score'] = summary.get('normalized_score')
+        frame_scores = summary.get('frame_scores')
+        if frame_scores:
+            record['frame_scores'] = frame_scores
+
+
+def _ensure_score_summary(record: ProcessingRecord) -> Optional[Dict[str, Any]]:
+    if record.get('score_summary'):
+        return record['score_summary']
+    metrics = record.get('frame_metrics')
+    if not metrics:
+        return None
+    calibration = DEFAULT_CALIBRATION
+    video_path = record.get('video_path')
+    if video_path:
+        context = get_pipeline_context(video_path)
+        if context and context.get('score_summary') and context['score_summary'].get('calibration'):
+            calibration = context['score_summary']['calibration']
+    summary = compute_video_score(metrics, calibration=calibration)
+    record['score_summary'] = summary
+    record['video_score'] = summary.get('normalized_score')
+    record['frame_scores'] = summary.get('frame_scores')
+    return summary
+
+
 def _compose_cached_upload_payload(record: ProcessingRecord, embeddings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    _ensure_score_summary(record)
     keyframes = record.get('keyframes') or []
     by_timestamp = {
         kf.get('timestamp'): kf for kf in keyframes if kf.get('timestamp') is not None
     }
+    frame_scores = record.get('frame_scores') or []
+    score_by_index = {
+        fs.get('frame_index'): fs for fs in frame_scores if fs.get('frame_index') is not None
+    }
+
+    def _lookup_score(source: Optional[Dict[str, Any]]) -> Optional[float]:
+        if not source:
+            return None
+        frame_idx = source.get('frame_index')
+        if frame_idx is not None and frame_idx in score_by_index:
+            return score_by_index[frame_idx].get('score')
+        ts = source.get('timestamp')
+        if ts is None:
+            return None
+        best = None
+        best_delta = float('inf')
+        for fs in frame_scores:
+            fs_ts = fs.get('timestamp')
+            if fs_ts is None:
+                continue
+            delta = abs(fs_ts - ts)
+            if delta < best_delta:
+                best_delta = delta
+                best = fs
+        if best is None or best_delta > 0.5:
+            return None
+        return best.get('score')
+
     payload: List[Dict[str, Any]] = []
     for index, emb in enumerate(embeddings):
         enriched = copy.deepcopy(emb)
@@ -62,9 +133,12 @@ def _compose_cached_upload_payload(record: ProcessingRecord, embeddings: List[Di
         if source is None and index < len(keyframes):
             source = keyframes[index]
         if source:
-            for field in ('file', 'buffer', 'content_type', 'extension'):
+            for field in ('buffer', 'content_type', 'extension', 'stage', 'frame_index'):
                 if source.get(field) is not None and not enriched.get(field):
                     enriched[field] = source[field]
+        score_value = _lookup_score(source)
+        if score_value is not None:
+            enriched['score'] = score_value
         payload.append(enriched)
     return payload
 
@@ -92,6 +166,7 @@ def _ensure_preprocessing(video_path: str) -> ProcessingRecord:
     _PROCESSING_ALIASES[video_path] = video_id
     if normalized_path != video_path:
         _PROCESSING_ALIASES[normalized_path] = video_id
+    _merge_pipeline_context(record, normalized_path)
 
     try:
         if not record.get('keyframes'):
@@ -100,6 +175,7 @@ def _ensure_preprocessing(video_path: str) -> ProcessingRecord:
                 raise HTTPException(status_code=400, detail=f"No keyframes extracted for {normalized_path}")
             _update_cached_keyframes(normalized_path, keyframes)
             record = _PROCESSING_CACHE[video_id]
+            _merge_pipeline_context(record, normalized_path)
 
         if not record.get('embeddings'):
             keyframes_for_embed = record.get('keyframes') or []
@@ -110,6 +186,7 @@ def _ensure_preprocessing(video_path: str) -> ProcessingRecord:
                 raise HTTPException(status_code=400, detail="Embedding generation returned no results")
             _update_cached_embeddings(normalized_path, embeddings)
             record = _PROCESSING_CACHE[video_id]
+            _ensure_score_summary(record)
 
         return record
     except HTTPException:
@@ -140,36 +217,19 @@ def _update_cached_keyframes(video_path: str, keyframes: List[Dict[str, Any]]) -
         ts = base.get('timestamp')
         if ts is not None:
             source = by_timestamp.get(ts)
-        if not source and previous:
-            match = next((item for item in previous if item.get('file') == base.get('file')), None)
-            source = match
         if source:
             merged = copy.deepcopy(source)
             merged.update({k: v for k, v in base.items() if v is not None})
         else:
             merged = base
 
-        file_path = merged.get('file')
-        if file_path and os.path.isfile(file_path) and not merged.get('buffer'):
-            try:
-                with open(file_path, 'rb') as fh:
-                    merged['buffer'] = fh.read()
-            except OSError:
-                merged.setdefault('buffer', None)
-
-        if file_path:
-            content_type = mimetypes.guess_type(file_path)[0]
-            if content_type:
-                merged['content_type'] = content_type
-            extension = pathlib.Path(file_path).suffix
-            if extension:
-                merged['extension'] = extension
-
+        merged.pop('file', None)  # ensure no stale file references linger
         merged.setdefault('content_type', 'image/jpeg')
         merged.setdefault('extension', '.jpg')
         return merged
 
     record['keyframes'] = [_enrich(kf) for kf in keyframes]
+    _merge_pipeline_context(record, video_path)
     return video_id
 
 class KeyframeRequest(BaseModel):
@@ -184,6 +244,7 @@ class UploadRequest(BaseModel):
     cluster_id: str = Field(..., description="Identifier for the site/cluster grouping cameras")
     camera_id: str = Field(..., description="Camera identifier inside the cluster")
     extra: Dict[str, Any] | None = Field(default=None, description="Optional extra metadata to merge into bundle.extra")
+    metadata_timeout: Optional[float] = Field(default=None, description="Optional timeout (seconds) for metadata POST to insights backend")
 
     class Config:
         extra = "ignore"
@@ -203,27 +264,25 @@ def gen_keyframes(req: KeyframeRequest):
 
 @router.post('/embeddings')
 def gen_embeddings(req: EmbeddingRequest):
-    # Reconstruct expected keyframes directory
     video_id = _derive_video_id(req.video_path)
-    out_root = 'output_keyframes'
-    kf_dir = os.path.join(out_root, video_id)
-    if not os.path.isdir(kf_dir):
+    cache_id = _resolve_video_id(req.video_path) or video_id
+    record = _PROCESSING_CACHE.get(cache_id)
+    if not record or not record.get('keyframes'):
+        keyframes = extract_keyframes(req.video_path)
+        if not keyframes:
+            raise HTTPException(status_code=400, detail="Keyframe extraction produced no results")
+        _update_cached_keyframes(req.video_path, keyframes)
+        record = _PROCESSING_CACHE.get(video_id)
+
+    if not record or not record.get('keyframes'):
         raise HTTPException(status_code=400, detail="Keyframes not found. Run /preprocessing/keyframes first.")
-    # Gather keyframe files
-    files = [os.path.join(kf_dir, f) for f in os.listdir(kf_dir) if f.lower().endswith('.jpg')]
-    keyframes = []
-    for f in files:
-        # naive timestamp parse from filename pattern kf_<ms>ms.jpg
-        base = os.path.basename(f)
-        try:
-            ms = int(base.split('_')[1].replace('ms.jpg',''))
-            ts = ms / 1000.0
-        except Exception:
-            ts = 0.0
-        keyframes.append({'timestamp': ts, 'file': f})
+
+    keyframes = copy.deepcopy(record['keyframes'])
     emb = generate_clip_embeddings(keyframes)
-    _update_cached_keyframes(req.video_path, keyframes)
     _update_cached_embeddings(req.video_path, emb)
+    updated_record = _PROCESSING_CACHE.get(cache_id) or _PROCESSING_CACHE.get(video_id)
+    if updated_record:
+        _ensure_score_summary(updated_record)
     return {"video_path": req.video_path, "video_id": video_id, "count": len(emb), "embeddings": emb}
 
 @router.post('/upload')
@@ -277,7 +336,7 @@ def upload_bundle(req: UploadRequest):
 
     missing_sources = [
         idx for idx, item in enumerate(keyframe_payload)
-        if not item.get('buffer') and not (item.get('file') and os.path.isfile(item['file']))
+        if not item.get('buffer')
     ]
     if missing_sources:
         raise HTTPException(
@@ -289,13 +348,17 @@ def upload_bundle(req: UploadRequest):
             ),
         )
 
-    res = upload_keyframe_bundle(
-        keyframe_payload,
-        resolved_video_id,
-        cluster_id=req.cluster_id,
-        camera_id=req.camera_id,
-        extra_metadata=req.extra,
-    )
+    try:
+        res = upload_keyframe_bundle(
+            keyframe_payload,
+            resolved_video_id,
+            cluster_id=req.cluster_id,
+            camera_id=req.camera_id,
+            extra_metadata=req.extra,
+            metadata_timeout=req.metadata_timeout,
+        )
+    except MetadataUploadTimeout as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
     return res
 
 
