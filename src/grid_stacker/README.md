@@ -10,6 +10,33 @@ Instead of sending individual keyframe images to the model, this module stacks m
 2. **Preserves temporal context**: Frames arranged in time order
 3. **Maintains quality**: No downscaling of individual frames
 4. **Enables pattern detection**: Model sees frame sequence spatially
+5. **Burned-in metadata**: Each frame cell includes Frame ID, timestamp, and camera name
+
+## Burned-In Metadata
+
+Each frame cell in the grid displays visible metadata overlay:
+
+- **Frame ID**: F01, F02, F03, etc.
+- **Timestamp**: HH:MM:SS.mmm format
+- **Camera Name**: Optional camera identifier
+
+The metadata is rendered with semi-transparent background for readability and is visible to the PHI-4 model during analysis.
+
+**Configuration:**
+```python
+from src.grid_stacker import KeyframeGridStacker, BurnInConfig
+
+burn_in = BurnInConfig(
+    enabled=True,
+    show_frame_id=True,
+    show_timestamp=True,
+    show_camera_name=True,
+    font_scale=0.8,
+    font_thickness=2
+)
+
+stacker = KeyframeGridStacker(n=2, burn_in_config=burn_in)
+```
 
 ## Grid Layout
 

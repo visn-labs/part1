@@ -80,6 +80,12 @@ This document summarizes the comprehensive implementation of the Insights V2 age
   - Grid strategy calculation
   - "Max 5 Grids" rule enforcement
   
+- **keyframe_discovery.py**: `KeyframeDiscoveryAgent`, `SearchScope`, `DiscoveryResult`
+  - Intelligent query analysis for automatic keyframe retrieval
+  - Location and time reference extraction
+  - Search scope determination (SPECIFIC_VIDEO, SPECIFIC_CAMERA, CLUSTER_WIDE, GLOBAL)
+  - Video registry consultation for data availability
+  
 - **context_scout.py**: `ContextScoutAgent`, `SearchWindow`, `SpatiotemporalQuery`
   - Spatiotemporal search planning
   - Travel time-based camera selection
@@ -92,6 +98,21 @@ This document summarizes the comprehensive implementation of the Insights V2 age
 - **Burned-in metadata**: Frame ID, timestamp, camera name visible in pixels
 - **Dynamic font sizing**: Scales with frame dimensions
 - **Semi-transparent background**: Readable overlay
+
+#### Payload Optimizer (`src/utils/payload_optimizer.py`)
+- **MAX_IMAGES_PER_REQUEST**: Hard limit of 5 images (PHI-4 API constraint)
+- **3-Stage Optimization**:
+  1. Quality reduction (100 to 75)
+  2. Downscaling (50% reduction)
+  3. Count reduction (limit grid count)
+- **Payload size management**: 10 MB max, 8 MB target
+- **Automatic application**: Integrated in all RAG analysis methods
+
+#### Reasoning Advisor (`src/rag/reasoning_advisor.py`)
+- **ReasoningAdvisor**: PHI-4 reasoning model integration
+- **Dynamic parameter selection**: Analyzes queries to determine optimal grid_size, max_grids, downscale_factor
+- **Fallback strategy**: Rule-based parameter selection when reasoning API unavailable
+- **Status**: Created but not yet integrated into orchestrator workflow (uses fallback by default)
 
 #### Visual Reasoning (`src/agents/visual_reasoning.py`)
 - `VisualReasoningAgent`, `ReasoningChain`, `VisualEvidence`
@@ -241,5 +262,26 @@ insights_v2/src/
 1. **Testing**: Unit tests for agents, integration tests for workflows
 2. **Performance**: Caching, async optimization, batch processing
 3. **Edge Cases**: Error handling, graceful degradation
-4. **Monitoring**: Metrics, logging, health checks
-5. **Documentation**: API examples, deployment guide
+4. **Monitoring**: Metrics, logging, health checks (COMPLETED: GET /health/detailed)
+5. **Documentation**: API examples, deployment guide (UPDATED: README.md and IMPLEMENTATION_SUMMARY.md)
+6. **PHI-4 Reasoning Integration**: Wire reasoning advisor into orchestrator workflow
+
+## Recent Updates (Version 2.2)
+
+### Bug Fixes
+1. **Cluster Pulse Method**: Fixed `update_cluster_pulse()` to `set_cluster_pulse()` in `cluster_analyst.py`
+2. **Video Registry Type**: Fixed `get_all_videos()` return type handling (list, not dict)
+3. **Keyframe Limiting**: Fixed 23 keyframes being sent when strategy specified 18 frames
+
+### New Features
+1. **Payload Optimizer**: 3-stage optimization to meet PHI-4 API limits
+2. **Reasoning Advisor**: PHI-4 reasoning model integration for parameter selection
+3. **Health Check System**: Comprehensive subsystem validation via GET /health/detailed
+4. **Enhanced Diagnostics**: Cluster pulse now provides helpful messages when data is missing
+
+### Architecture Additions
+- `src/utils/payload_optimizer.py`: Image payload optimization
+- `src/utils/azure_inspector.py`: Azure resource diagnostics
+- `src/rag/reasoning_advisor.py`: PHI-4 reasoning for parameters
+- `src/api/routers/system.py`: Enhanced with detailed health check endpoint
+- `src/storage/azure_bootstrap.py`: Added connection validation function

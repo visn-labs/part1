@@ -95,13 +95,16 @@ insights_v2/
 │   │   └── retrieval.py         # Smart keyframe retrieval service
 │   │
 │   ├── rag/                     # RAG pipeline
-│   │   └── pipeline.py          # Grid-aware RAG
+│   │   ├── pipeline.py          # Grid-aware RAG
+│   │   └── reasoning_advisor.py # PHI-4 reasoning for parameter optimization
 │   │
 │   ├── prompts/                 # Prompt templates
 │   │   └── templates.py         # Grid-aware prompts for PHI-4
 │   │
 │   └── utils/                   # Utilities
-│       └── scoring.py           # Video scoring
+│       ├── scoring.py           # Video scoring
+│       ├── payload_optimizer.py # Image payload optimization
+│       └── azure_inspector.py   # Azure resource diagnostics
 │
 ├── tests/                       # Test suite
 ├── requirements.txt
@@ -396,9 +399,73 @@ Plan multi-camera entity tracking search.
 
 Get cluster activity summary.
 
+**Query Parameters:**
+- `period_hours` (optional): Number of hours to analyze (default: 1)
+
+**Response:**
+```json
+{
+    "cluster_id": "building_a",
+    "summary": "Activity summary...",
+    "activity_level": "normal",
+    "camera_activity": {},
+    "peak_times": [],
+    "quiet_times": [],
+    "patterns": [],
+    "anomalies": [],
+    "generated_at": "2026-01-10T12:00:00Z"
+}
+```
+
+**Note**: Cluster pulse relies on visual memory populated during video analysis. If no analysis has been run, the endpoint provides diagnostic messages and suggests next steps.
+
 #### GET /cluster/{cluster_id}/overview
 
 Get cluster spatial overview including camera topology.
+
+### System Health Endpoints
+
+#### GET /health
+
+Basic health check endpoint.
+
+**Response:**
+```json
+{
+    "status": "healthy",
+    "timestamp": "2026-01-10T12:00:00Z"
+}
+```
+
+#### GET /health/detailed
+
+Comprehensive system health check validating all subsystems.
+
+**Response:**
+```json
+{
+    "status": "healthy",
+    "checks": {
+        "azure_storage": {"status": "healthy", "message": "Connected"},
+        "video_registry": {"status": "healthy", "videos": 42, "clusters": 3},
+        "living_map": {"status": "healthy", "clusters": 3, "cameras": 15},
+        "phi4_config": {"status": "healthy", "endpoint": "configured"}
+    },
+    "warnings": [],
+    "errors": []
+}
+```
+
+**Status Values:**
+- `healthy`: All systems operational
+- `degraded`: Some non-critical systems unavailable
+- `unhealthy`: Critical systems unavailable
+
+**Subsystems Checked:**
+1. **Azure Storage**: Blob storage connection validation
+2. **Video Registry**: Video count and cluster availability
+3. **Living Map**: Camera topology status
+4. **PHI-4 Configuration**: API endpoint validation
 
 ### Session Endpoints (Optional)
 
@@ -510,6 +577,36 @@ The system maintains a dynamic graph of camera relationships:
 - **Edges**: Travel times between cameras (learned from observations)
 - **Queries**: Shortest path, neighbors, entrance/exit cameras
 
+### Payload Optimization
+
+The payload optimizer enforces PHI-4 API constraints and optimizes image transmission:
+
+**Constraints:**
+- Maximum 5 images per API request (PHI-4 hard limit)
+- Maximum payload size of 10 MB (target: 8 MB)
+
+**Optimization Strategy (3 stages):**
+1. **Quality Reduction**: Reduce JPEG quality from 100 to 75
+2. **Downscaling**: Reduce image dimensions by 50% if still too large
+3. **Count Reduction**: Limit number of grids if payload exceeds limits
+
+The optimizer is automatically applied in all analysis methods before sending to PHI-4.
+
+### Reasoning Advisor
+
+The reasoning advisor uses PHI-4 reasoning model for dynamic parameter optimization:
+
+**Purpose**: Analyze user queries to determine optimal grid parameters
+- `grid_size` (n): 2x2, 3x3, or 4x4
+- `max_grids`: Maximum number of grids to process
+- `downscale_factor`: Image downscaling factor
+
+**Strategy:**
+- Primary: PHI-4 reasoning model call for intelligent parameter selection
+- Fallback: Rule-based parameter selection when reasoning API unavailable
+
+**Note**: Currently uses rule-based fallback by default. PHI-4 reasoning integration exists but is not yet wired into the orchestrator workflow.
+
 ---
 
 ## Azure Storage Structure
@@ -568,7 +665,7 @@ pytest tests/ --cov=src --cov-report=html
 |----------|---------|-------------|
 | `AZURE_STORAGE_CONNECTION_STRING` | - | Azure Storage connection string |
 | `AZURE_BLOB_CONTAINER` | `video-keyframes` | Container for keyframes |
-| `AZURE_PHI_ENDPOINT` | - | PHI-4 model endpoint URL |
+| `AZURE_PHI_ENDPOINT` | - | PHI-4 multimodal model endpoint URL |
 | `AZURE_PHI_API_KEY` | - | PHI-4 API key |
 | `DEFAULT_GRID_SIZE` | `2` | Default NxN grid dimension |
 | `MAX_GRID_SIZE` | `4` | Maximum allowed grid size |
@@ -576,7 +673,11 @@ pytest tests/ --cov=src --cov-report=html
 | `JPEG_QUALITY` | `90` | JPEG encoding quality |
 | `OUTPUT_DIR` | `./output` | Local output directory |
 | `SESSION_TIMEOUT_MINUTES` | `30` | Session inactivity timeout |
-| `MAX_GRIDS_PER_ANALYSIS` | `5` | Maximum grids per single analysis |
+| `MAX_GRIDS_PER_ANALYSIS` | `5` | Maximum grids per single analysis (PHI-4 API limit) |
+| `MAX_PAYLOAD_SIZE_MB` | `10` | Maximum payload size for API requests |
+| `TARGET_PAYLOAD_SIZE_MB` | `8` | Target payload size after optimization |
+
+**Note**: `MAX_GRIDS_PER_ANALYSIS` is enforced by PHI-4 API constraint (maximum 5 images per request). The payload optimizer automatically applies quality reduction, downscaling, and count reduction to meet this limit.
 
 ---
 
@@ -644,11 +745,20 @@ MIT License - See LICENSE file for details.
 
 ## Version History
 
-### Version 2.1 (Current)
+### Version 2.2 (Current)
+- Payload optimizer with 3-stage optimization strategy
+- PHI-4 API limit enforcement (5 images per request)
+- Reasoning advisor for dynamic parameter selection
+- Comprehensive health check system with subsystem validation
+- Enhanced cluster pulse with diagnostic messages
+- Bug fixes: cluster pulse method naming, video registry list handling
+
+### Version 2.1
 - Deterministic video IDs for cross-session persistence
 - Automatic session creation (implicit sessions)
 - Smart keyframe retrieval without mandatory video_id
 - Video registry for persistent video tracking
+- Keyframe limiting bug fix (23 frames to 18 frames)
 
 ### Version 2.0
 - State management with persistent sessions
