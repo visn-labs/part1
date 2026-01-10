@@ -1,0 +1,30 @@
+# Insights V2 - Unified Video Analysis Pipeline
+# Core Framework
+fastapi>=0.100.0
+uvicorn>=0.23.0
+pydantic>=2.0.0
+
+# Computer Vision & ML
+opencv-python>=4.8.0
+numpy>=1.24.0
+Pillow>=10.0.0
+torch>=2.0.0
+torchvision>=0.15.0
+transformers>=4.30.0
+tqdm>=4.65.0
+
+# Azure Services
+azure-storage-blob>=12.17.0
+
+# HTTP & Async
+httpx>=0.24.0
+aiofiles>=23.0.0
+
+# Configuration & Utils
+pyyaml>=6.0
+python-multipart>=0.0.6
+
+# Testing
+pytest>=7.4.0
+pytest-asyncio>=0.21.0
+requests>=2.31.0
