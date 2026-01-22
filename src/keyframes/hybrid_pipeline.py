@@ -19,7 +19,7 @@ import numpy as np
 
 from .adaptive_threshold import AdaptiveThresholdManager
 from .stages import Stage1Motion, Stage2Texture
-from ..utils.scoring import compute_video_score, DEFAULT_CALIBRATION
+from ..utils.scoring import compute_video_score, CompositeScore, ClusterStatistics
 
 # Optional tqdm support
 T_iter = TypeVar("T_iter")
@@ -100,16 +100,32 @@ class HybridPipeline:
         )
         
         self.frame_metrics: List[Dict[str, float]] = []
-        self.score_summary: Optional[Dict[str, Any]] = None
-        self._calibration = float(cfg.get("scoring_calibration", DEFAULT_CALIBRATION))
+        self.score_summary: Optional[CompositeScore] = None
+        self._cluster_stats: Optional[ClusterStatistics] = None
     
-    def run(self) -> List[Dict[str, Any]]:
+    def set_cluster_context(self, cluster_stats: ClusterStatistics) -> None:
+        """
+        Set cluster context for context-aware scoring.
+        
+        Args:
+            cluster_stats: Historical statistics for the cluster/camera.
+        """
+        self._cluster_stats = cluster_stats
+    
+    def run(self, cluster_context: Optional[ClusterStatistics] = None) -> List[Dict[str, Any]]:
         """
         Run the pipeline on the configured video.
+        
+        Args:
+            cluster_context: Optional cluster statistics for context-aware scoring.
         
         Returns:
             List of keyframe dictionaries.
         """
+        # Use provided context or previously set context
+        if cluster_context is not None:
+            self._cluster_stats = cluster_context
+        
         cfg = self.cfg
         video_path = cfg["video_path"]
         
@@ -224,16 +240,19 @@ class HybridPipeline:
             
             elapsed = time.time() - start
             
-            # Compute video score
+            # Compute video score using new composite scoring
             self.score_summary = compute_video_score(
-                self.frame_metrics, calibration=self._calibration
+                self.frame_metrics, 
+                cluster_stats=self._cluster_stats,
             )
             
             if cfg.get("verbose", True):
                 video_name = pathlib.Path(video_path).stem
+                score_info = f"score={self.score_summary.final_score:.3f}"
+                tags_info = ", ".join(t.value for t in self.score_summary.tags[:3])
                 print(
                     f"Pipeline finished for {video_name}: "
-                    f"{len(results)} keyframes in {elapsed:.2f}s"
+                    f"{len(results)} keyframes in {elapsed:.2f}s ({score_info}, tags=[{tags_info}])"
                 )
             
             return results

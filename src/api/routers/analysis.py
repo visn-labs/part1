@@ -174,7 +174,7 @@ async def summarize_video(
 ) -> SummarizeResponse:
     """Generate a summary of video content."""
     # Get video data
-    video_data = get_video_data(video_id)
+    video_data = await get_video_data(video_id)
     keyframes = video_data.get("keyframes", [])
     
     if not keyframes:
@@ -247,7 +247,7 @@ async def reason_video(
 ) -> ReasonResponse:
     """Answer a question about video content."""
     # Get video data
-    video_data = get_video_data(video_id)
+    video_data = await get_video_data(video_id)
     keyframes = video_data.get("keyframes", [])
     
     if not keyframes:
@@ -328,7 +328,7 @@ async def generate_metadata(
 ) -> MetadataResponse:
     """Generate structured metadata for video content."""
     # Get video data
-    video_data = get_video_data(video_id)
+    video_data = await get_video_data(video_id)
     keyframes = video_data.get("keyframes", [])
     
     if not keyframes:
@@ -383,7 +383,7 @@ async def generate_metadata(
 )
 async def get_video_metrics(video_id: str) -> Dict[str, Any]:
     """Get frame metrics and scoring information for a processed video."""
-    video_data = get_video_data(video_id)
+    video_data = await get_video_data(video_id)
     
     return {
         "video_id": video_id,
@@ -406,7 +406,7 @@ async def custom_analysis(
     
     This endpoint allows arbitrary prompts for flexible analysis use cases.
     """
-    video_data = get_video_data(video_id)
+    video_data = await get_video_data(video_id)
     keyframes = video_data.get("keyframes", [])
     
     if not keyframes:

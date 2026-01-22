@@ -89,6 +89,10 @@ class SessionState:
     intricacy_preference: str = "auto"
     """Preferred intricacy level: 'low', 'high', or 'auto'."""
     
+    # Physical Location (standardized format)
+    location_data: Optional[Dict[str, Any]] = None
+    """Standardized physical location data from 3-tier detection."""
+    
     def __post_init__(self):
         if not self.session_id:
             self.session_id = str(uuid.uuid4())

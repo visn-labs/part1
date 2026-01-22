@@ -233,9 +233,51 @@ class ClusterPulseResponse(BaseModel):
 
 
 class SetLocationRequest(BaseModel):
-    """Request to set user location."""
-    cluster_id: str
-    camera_id: Optional[str] = None
+    """Request to set user location with multi-source detection support."""
+    # Video context (existing fields)
+    cluster_id: Optional[str] = Field(None, description="Target cluster ID")
+    camera_id: Optional[str] = Field(None, description="Target camera ID within cluster")
+    
+    # Location detection inputs (new fields)
+    location_text: Optional[str] = Field(
+        None,
+        description="User-provided location text (e.g., 'Downtown Seattle office', '123 Main St'). Will be parsed by PHI-4.",
+        example="Downtown Seattle, near Pike Place Market"
+    )
+    use_device_location: bool = Field(
+        False,
+        description="Attempt to get location from Windows Geolocation API"
+    )
+    use_ip_location: bool = Field(
+        False,
+        description="Use IP-based geocoding as fallback"
+    )
+    coordinates: Optional[Dict[str, float]] = Field(
+        None,
+        description="Direct coordinates input: {'latitude': 47.6, 'longitude': -122.3}",
+        example={"latitude": 47.6062, "longitude": -122.3321}
+    )
+
+
+class SetLocationResponse(BaseModel):
+    """Response from location setting endpoint."""
+    session_id: str
+    active_cluster: Optional[str]
+    active_camera: Optional[str]
+    
+    # Standardized location data
+    location: Optional[Dict[str, Any]] = Field(
+        None,
+        description="Standardized location information"
+    )
+    location_source: Optional[str] = Field(
+        None,
+        description="Source of location data: user_text, device_gps, ip_geocode, manual"
+    )
+    location_display: Optional[str] = Field(
+        None,
+        description="Human-readable location string"
+    )
 
 
 # =============================================================================
@@ -282,21 +324,95 @@ async def get_session_status(
 
 @router.post(
     "/session/location",
+    response_model=SetLocationResponse,
     summary="Set user location",
-    description="Set the user's current cluster/camera context.",
+    description="""
+Set the user's current location context with multi-source detection.
+
+**Location Detection Priority:**
+1. **User Text** (if provided): Parsed by PHI-4 to extract structured location
+2. **Device GPS** (if use_device_location=true): Windows Geolocation API
+3. **IP Geocoding** (if use_ip_location=true): Approximate location from IP
+4. **Direct Coordinates** (if provided): Used as-is with optional reverse geocoding
+
+All location data is standardized to a common schema including:
+- Address fields (address_line, city, state_province, country, postal_code)
+- Coordinates (latitude, longitude, altitude)
+- Accuracy and confidence metrics
+- Source tracking for audit purposes
+""",
 )
 async def set_location(
     request: SetLocationRequest,
     session: SessionState = Depends(get_session),
-) -> Dict[str, Any]:
-    """Set user location context."""
-    session.set_location(request.cluster_id, request.camera_id)
+) -> SetLocationResponse:
+    """Set user location context with multi-source detection."""
+    from ...utils.location import get_location_detector, StandardLocation, LocationSource
     
-    return {
-        "session_id": session.session_id,
-        "active_cluster": session.current_cluster_id,
-        "active_camera": session.current_camera_id,
-    }
+    # Set video context if provided
+    if request.cluster_id:
+        session.set_location(request.cluster_id, request.camera_id)
+    
+    # Detect location using 3-tier system
+    location_data: Optional[StandardLocation] = None
+    detector = get_location_detector()
+    
+    # Priority 1: Direct coordinates (manual input)
+    if request.coordinates and "latitude" in request.coordinates and "longitude" in request.coordinates:
+        location_data = StandardLocation.from_coordinates(
+            latitude=request.coordinates["latitude"],
+            longitude=request.coordinates["longitude"],
+            source=LocationSource.MANUAL,
+        )
+        # Optionally reverse geocode to get address
+        enriched = await detector.reverse_geocode(
+            location_data.latitude,
+            location_data.longitude,
+        )
+        if enriched:
+            enriched.source = LocationSource.MANUAL
+            location_data = enriched
+    
+    # Priority 2: User text parsing via PHI-4
+    elif request.location_text and request.location_text.strip():
+        location_data = await detector.detect_location(
+            user_text=request.location_text,
+            try_device_location=False,
+            try_ip_geocode=False,
+        )
+    
+    # Priority 3: Device location (Windows Geolocation)
+    elif request.use_device_location:
+        location_data = await detector.detect_location(
+            user_text=None,
+            try_device_location=True,
+            try_ip_geocode=request.use_ip_location,
+        )
+    
+    # Priority 4: IP geocoding only
+    elif request.use_ip_location:
+        location_data = await detector.detect_location(
+            user_text=None,
+            try_device_location=False,
+            try_ip_geocode=True,
+        )
+    
+    # Store location in session if detected
+    if location_data:
+        # Store as session metadata
+        if not hasattr(session, 'location_data'):
+            session.location_data = {}
+        session.location_data = location_data.to_dict()
+    
+    # Build response
+    return SetLocationResponse(
+        session_id=session.session_id,
+        active_cluster=session.current_cluster_id,
+        active_camera=session.current_camera_id,
+        location=location_data.to_dict() if location_data else None,
+        location_source=location_data.source.value if location_data else None,
+        location_display=location_data.get_display_string() if location_data else None,
+    )
 
 
 # =============================================================================
@@ -316,7 +432,15 @@ def _sanitize_param(value: Optional[str]) -> Optional[str]:
 
 def _get_default_prompt() -> str:
     """Get default analysis prompt when none provided."""
-    return "Analyze and describe the scene. Provide a comprehensive summary of what you observe."
+    return """Provide a comprehensive GLOBAL summary of this video.
+
+Describe:
+1. The overall scene/setting and what is happening
+2. Key events or activities that occur from beginning to end
+3. Any notable changes or patterns throughout the video
+4. The general narrative or story the video tells
+
+Treat all frames as moments from one continuous video, not separate images. Focus on the video as a whole."""
 
 
 # =============================================================================
@@ -413,7 +537,7 @@ async def analyze_video(
         # Try to get from video store as fallback
         if video_id:
             try:
-                video_data = get_video_data(video_id)
+                video_data = await get_video_data(video_id)
                 keyframes = video_data.get("keyframes", [])
             except HTTPException:
                 pass

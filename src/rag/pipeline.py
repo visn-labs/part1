@@ -380,9 +380,20 @@ The keyframes span from {time_start:.2f}s to {time_end:.2f}s and are presented a
             print(f"Payload optimized: {original_count} -> {len(grids)} grids, "
                   f"{opt_info['original_size']//1024}KB -> {opt_info['final_size']//1024}KB")
         
+        # Use global video summary prompt if no specific query provided
+        default_query = """Provide a comprehensive GLOBAL summary of this video.
+
+Describe:
+1. The overall scene/setting and what is happening
+2. Key events or activities that occur from beginning to end
+3. Any notable changes or patterns throughout the video
+4. The general narrative or story the video tells
+
+Treat all frames as moments from one continuous video, not separate images. Focus on the video as a whole."""
+        
         messages = self._build_grid_messages(
             grids,
-            query=query or "Provide a concise summary of the video content.",
+            query=query or default_query,
             mode="summary",
             video_metadata=video_metadata,
         )

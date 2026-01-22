@@ -135,6 +135,59 @@ class ContextScoutAgent:
         self.path_finder = PathFinder(self.living_map)
         self.spatial_query = SpatialQuery(self.living_map)
     
+    def _ensure_topology_from_registry(self, cluster_id: str) -> bool:
+        """
+        Ensure cluster topology exists by building from video registry if needed.
+        
+        Args:
+            cluster_id: Cluster to ensure topology for.
+            
+        Returns:
+            True if topology is available (existing or newly built).
+        """
+        from ..storage.video_registry import list_videos_by_cluster, get_video_entry
+        from ..living_map.topology import CameraNode, CameraStatus
+        
+        # Check if topology already exists
+        topology = self.living_map.get_cluster_topology(cluster_id)
+        if topology and topology.camera_count > 0:
+            return True
+        
+        # Try to build from video registry
+        video_ids = list_videos_by_cluster(cluster_id)
+        if not video_ids:
+            return False
+        
+        # Ensure cluster exists
+        topology = self.living_map.ensure_cluster(cluster_id, name=cluster_id)
+        
+        # Add cameras from video entries
+        cameras_added = set()
+        for vid in video_ids:
+            entry = get_video_entry(vid)
+            if entry and entry.get("camera_id"):
+                camera_id = entry["camera_id"]
+                if camera_id not in cameras_added:
+                    # Add camera to topology if not present
+                    if not topology.get_camera(camera_id):
+                        camera_node = CameraNode(
+                            camera_id=camera_id,
+                            cluster_id=cluster_id,
+                            name=camera_id,
+                            status=CameraStatus.ACTIVE,
+                        )
+                        topology.add_camera(camera_node)
+                    cameras_added.add(camera_id)
+        
+        # Add basic edges between cameras (assume they're connected)
+        # Use a default travel time of 30 seconds between cameras
+        camera_list = list(cameras_added)
+        for i, cam1 in enumerate(camera_list):
+            for cam2 in camera_list[i+1:]:
+                topology.add_edge(cam1, cam2, travel_time_seconds=30.0, bidirectional=True)
+        
+        return len(cameras_added) > 0
+    
     def plan_tracking_search(
         self,
         query: SpatiotemporalQuery,
@@ -152,10 +205,13 @@ class ContextScoutAgent:
         """
         search_windows = []
         
+        # Ensure topology exists (build from registry if needed)
+        self._ensure_topology_from_registry(query.origin_cluster)
+        
         # Get cluster topology
         topology = self.living_map.get_cluster_topology(query.origin_cluster)
-        if not topology:
-            # No topology available, return origin-only search
+        if not topology or topology.camera_count == 0:
+            # Still no topology available, return origin-only search
             return [SearchWindow(
                 camera_id=query.origin_camera,
                 cluster_id=query.origin_cluster,
@@ -163,7 +219,7 @@ class ContextScoutAgent:
                 end_time=query.origin_time + timedelta(seconds=query.time_buffer),
                 priority=1,
                 confidence=1.0,
-                reason="Origin camera (no topology available)",
+                reason="Origin camera (no topology available - upload videos to this cluster)",
             )]
         
         # Get reachable cameras with travel times

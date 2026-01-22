@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ..config import get_settings
 from ..state.session import SessionState
 from ..state.global_state import get_global_state
+from ..utils.scoring import CompositeScore, SignificanceTag
 
 
 class IntricacyLevel(str, Enum):
@@ -622,4 +623,113 @@ class OrchestratorAgent:
                 },
             })
         
-        return agents
+        return agents    
+    def plan_with_score_awareness(
+        self,
+        prompt: str,
+        video_id: str,
+        cluster_id: str,
+        camera_id: str,
+        total_keyframes: int,
+        video_duration: float,
+        video_score: Optional[CompositeScore] = None,
+        session: Optional[SessionState] = None,
+    ) -> Dict[str, Any]:
+        """
+        Create analysis plan with score-aware routing.
+        
+        High score videos get full PHI-4 multimodal analysis.
+        Low score videos may get text-only summary or be skipped.
+        
+        Args:
+            prompt: User's natural language prompt.
+            video_id: Video to analyze.
+            cluster_id: Cluster context.
+            camera_id: Camera context.
+            total_keyframes: Available keyframes.
+            video_duration: Video duration.
+            video_score: Optional composite score for routing decisions.
+            session: Optional session state.
+            
+        Returns:
+            Analysis plan dict with intent, strategy, routing, and cost optimization.
+        """
+        # Get base plan
+        plan = self.create_analysis_plan(
+            prompt=prompt,
+            video_id=video_id,
+            cluster_id=cluster_id,
+            camera_id=camera_id,
+            total_keyframes=total_keyframes,
+            video_duration=video_duration,
+            session=session,
+        )
+        
+        if video_score is None:
+            plan["score_aware"] = False
+            plan["processing_tier"] = "full"
+            return plan
+        
+        plan["score_aware"] = True
+        plan["video_score"] = video_score.to_dict()
+        
+        # Determine processing tier based on score
+        final_score = video_score.final_score
+        tags = video_score.tags
+        
+        if final_score >= 0.7 or SignificanceTag.ANOMALOUS in tags:
+            # High priority - full PHI-4 multimodal analysis
+            plan["processing_tier"] = "full"
+            plan["cost_note"] = "High significance - full visual analysis"
+            
+        elif final_score >= 0.4:
+            # Medium priority - standard analysis
+            plan["processing_tier"] = "standard"
+            plan["cost_note"] = "Standard significance - normal processing"
+            
+        elif final_score >= 0.2:
+            # Low priority - reduced analysis
+            plan["processing_tier"] = "reduced"
+            plan["cost_note"] = "Low significance - reduced grid count"
+            # Reduce grid count for cost savings
+            strategy = plan["strategy"]
+            strategy["max_grids"] = min(2, strategy["max_grids"])
+            strategy["total_frames_target"] = strategy["grid_size"] ** 2 * strategy["max_grids"]
+            
+        else:
+            # Very low priority - text summary only or skip
+            if SignificanceTag.BACKGROUND_NOISE in tags:
+                plan["processing_tier"] = "skip"
+                plan["cost_note"] = "Background noise only - recommend skipping"
+                plan["skip_reason"] = "Video contains only background noise with no significant events"
+            else:
+                plan["processing_tier"] = "minimal"
+                plan["cost_note"] = "Minimal significance - single grid analysis"
+                strategy = plan["strategy"]
+                strategy["max_grids"] = 1
+                strategy["grid_size"] = 2
+                strategy["total_frames_target"] = 4
+        
+        # Add score-based context hints for prompts
+        plan["score_hints"] = self._generate_score_hints(video_score)
+        
+        return plan
+    
+    def _generate_score_hints(self, score: CompositeScore) -> List[str]:
+        """Generate analysis hints based on score components."""
+        hints = []
+        
+        components = score.components
+        
+        if components.peak_to_noise_ratio >= 3.0 and components.burst_density < 0.15:
+            hints.append("Focus on identifying the isolated significant event")
+        elif components.burst_density >= 0.3:
+            hints.append("Summarize sustained activity patterns")
+        
+        if SignificanceTag.PATTERN_SHIFT in score.tags:
+            hints.append("Note potential changes from baseline activity")
+        
+        if SignificanceTag.ANOMALOUS in score.tags:
+            hints.append("Investigate unusual activity compared to historical patterns")
+        
+        return hints

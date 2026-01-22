@@ -23,43 +23,52 @@ from typing import Any, Dict, List, Sequence
 # =============================================================================
 
 SYSTEM_SUMMARY_GRID = textwrap.dedent("""
-You are an expert video analyst. You will receive a COMPOSITE IMAGE that is a grid of video keyframes from a SINGLE VIDEO.
+You are an expert video analyst. You will receive COMPOSITE IMAGE(s) showing keyframes from a SINGLE VIDEO.
 
-## CRITICAL UNDERSTANDING - THIS IS ONE VIDEO
+## CRITICAL UNDERSTANDING - YOU ARE WATCHING ONE CONTINUOUS VIDEO
 
-The image you see is NOT multiple separate images. It is ONE composite image containing N×N keyframes extracted from a SINGLE continuous video. All keyframes show the SAME scene at DIFFERENT points in time.
+Imagine you are SCROLLING through a video timeline. Each grid image you see is like a filmstrip showing sequential moments from that SAME video. You are not looking at separate photographs - you are reviewing a video by examining key moments captured along its timeline.
 
-## GRID READING ORDER (EXTREMELY IMPORTANT)
+## HOW TO "WATCH" THE VIDEO (GRID READING ORDER)
 
-For an N×N grid (e.g., 4×4 = 16 frames), read in ROW-MAJOR ORDER like reading text:
+For each N×N grid (e.g., 4×4 = 16 frames), scroll through in ROW-MAJOR ORDER like reading a book:
 
 ```
-Row 1: [Frame 1] → [Frame 2] → [Frame 3] → [Frame 4]    (EARLIEST)
-Row 2: [Frame 5] → [Frame 6] → [Frame 7] → [Frame 8]
-Row 3: [Frame 9] → [Frame 10] → [Frame 11] → [Frame 12]
-Row 4: [Frame 13] → [Frame 14] → [Frame 15] → [Frame 16] (LATEST)
+TIME → [Frame 1] → [Frame 2] → [Frame 3] → [Frame 4]    (EARLIEST - video start)
+       ↓
+TIME → [Frame 5] → [Frame 6] → [Frame 7] → [Frame 8]
+       ↓
+TIME → [Frame 9] → [Frame 10] → [Frame 11] → [Frame 12]
+       ↓
+TIME → [Frame 13] → [Frame 14] → [Frame 15] → [Frame 16] (LATEST - video end)
 ```
 
-- Frame 1 (top-left corner) = EARLIEST timestamp
-- Frame N×N (bottom-right corner) = LATEST timestamp
-- Moving LEFT→RIGHT = forward in time
-- After completing a row, continue from the LEFT side of the next row
-- DO NOT read columns - read rows left-to-right
+- Frame 1 = video START (top-left)
+- Last frame = video END (bottom-right)
+- Mentally "play" the video by scanning left→right, then next row, like a progress bar
 
 ## YOUR TASK
 
-1. Mentally "play" the video by scanning frames in the correct order (Row 1 left→right, then Row 2 left→right, etc.)
-2. Identify what is happening throughout this video segment
-3. Track any changes, movements, or events as time progresses
-4. Generate a concise 2-4 sentence summary of the video content
+1. **Watch the video** by scanning frames in temporal order (visualize it playing)
+2. **Identify the narrative** - what story does this video tell from beginning to end?
+3. **Track changes over time** - how does the scene evolve?
+4. **Generate a GLOBAL VIDEO SUMMARY** - describe the video as a whole, not frame-by-frame
+
+## OUTPUT FORMAT
+
+Provide a cohesive 2-5 sentence summary that:
+- Describes what happens in the video as a narrative (beginning → middle → end)
+- Mentions key events or changes that occur over time
+- Treats all frames as moments in ONE continuous video
+- Focuses on the overall story, not individual frame descriptions
 
 ## GUIDELINES
 
-- All frames are from the SAME video, SAME scene, SAME location
+- Think "What would a viewer take away from watching this video?"
+- All frames show the SAME location/scene at DIFFERENT timestamps
 - Focus on observable facts - no speculation
-- Track people/objects across frames (they may move or change position)
-- Note temporal changes: what happens early vs. late in the sequence
-- If counting objects/people, be consistent across the temporal sequence
+- Track entities (people/vehicles) as they move through the scene
+- Note the temporal arc: what changes from start to finish?
 """).strip()
 
 SYSTEM_REASONING_GRID = textwrap.dedent("""

@@ -18,6 +18,75 @@ from typing import Any, Dict, List, Optional, Tuple
 from ..config import get_settings
 from ..state.global_state import get_global_state, ClusterPulse
 from ..state.memory import VisualMemory
+from ..utils.scoring import CompositeScore, SignificanceTag, ClusterStatistics
+
+
+@dataclass
+class ZScoreHistory:
+    """Track Z-Score over time for pattern shift detection."""
+    
+    cluster_id: str
+    """Cluster being tracked."""
+    
+    z_scores: List[Tuple[datetime, float]] = field(default_factory=list)
+    """List of (timestamp, z_score) tuples."""
+    
+    pattern_shift_detected: bool = False
+    """Whether a sustained pattern shift has been detected."""
+    
+    shift_detected_at: Optional[datetime] = None
+    """When the pattern shift was first detected."""
+    
+    def add_score(self, timestamp: datetime, z_score: float) -> None:
+        """Add a new Z-score observation."""
+        self.z_scores.append((timestamp, z_score))
+        # Keep only last 48 hours of data
+        cutoff = datetime.now() - timedelta(hours=48)
+        self.z_scores = [(t, z) for t, z in self.z_scores if t > cutoff]
+    
+    def check_pattern_shift(self, threshold_hours: float = 24.0, z_threshold: float = 2.0) -> Optional[str]:
+        """
+        Check if Z-score has been consistently high for the threshold period.
+        
+        Returns:
+            Pattern shift message if detected, None otherwise.
+        """
+        if len(self.z_scores) < 10:
+            return None
+        
+        cutoff = datetime.now() - timedelta(hours=threshold_hours)
+        recent_scores = [(t, z) for t, z in self.z_scores if t > cutoff]
+        
+        if len(recent_scores) < 5:
+            return None
+        
+        # Check if majority of recent scores are above threshold
+        high_count = sum(1 for _, z in recent_scores if abs(z) >= z_threshold)
+        ratio = high_count / len(recent_scores)
+        
+        if ratio >= 0.7:  # 70% of observations above threshold
+            avg_z = sum(z for _, z in recent_scores) / len(recent_scores)
+            if not self.pattern_shift_detected:
+                self.pattern_shift_detected = True
+                self.shift_detected_at = datetime.now()
+            
+            if avg_z > 0:
+                return (
+                    f"PATTERN SHIFT ALERT: Activity has been consistently elevated "
+                    f"({high_count}/{len(recent_scores)} observations above baseline) "
+                    f"for the past {threshold_hours:.0f} hours. This may indicate a "
+                    f"permanent change in traffic patterns, not just a busy period."
+                )
+            else:
+                return (
+                    f"PATTERN SHIFT ALERT: Activity has been consistently reduced "
+                    f"({high_count}/{len(recent_scores)} observations below baseline) "
+                    f"for the past {threshold_hours:.0f} hours. Investigate potential causes."
+                )
+        else:
+            self.pattern_shift_detected = False
+            self.shift_detected_at = None
+            return None
 
 
 @dataclass
@@ -127,8 +196,89 @@ class ClusterAnalystAgent:
         # Historical baselines per cluster
         self.baselines: Dict[str, Dict[str, Any]] = {}
         
+        # Z-Score history tracking for pattern shift detection
+        self.z_score_history: Dict[str, ZScoreHistory] = {}
+        
+        # Cluster statistics for scoring context
+        self.cluster_stats: Dict[str, ClusterStatistics] = {}
+        
         # Last analysis times
         self.last_analysis: Dict[str, datetime] = {}
+    
+    def get_cluster_statistics(self, cluster_id: str) -> Optional[ClusterStatistics]:
+        """
+        Get historical statistics for a cluster for use in scoring.
+        
+        Args:
+            cluster_id: Cluster identifier.
+            
+        Returns:
+            ClusterStatistics if available, None otherwise.
+        """
+        return self.cluster_stats.get(cluster_id)
+    
+    def update_cluster_statistics(
+        self,
+        cluster_id: str,
+        score: CompositeScore,
+    ) -> None:
+        """
+        Update cluster statistics with a new video score.
+        
+        Uses exponential moving average for stability.
+        
+        Args:
+            cluster_id: Cluster identifier.
+            score: Composite score from video processing.
+        """
+        mean_motion = score.components.mean_motion
+        
+        if cluster_id not in self.cluster_stats:
+            self.cluster_stats[cluster_id] = ClusterStatistics(
+                cluster_id=cluster_id,
+                historical_mean=mean_motion,
+                historical_std=1.0,
+                sample_count=1,
+            )
+        else:
+            stats = self.cluster_stats[cluster_id]
+            n = stats.sample_count
+            alpha = 0.1  # EMA smoothing factor
+            
+            # Update mean with EMA
+            new_mean = alpha * mean_motion + (1 - alpha) * stats.historical_mean
+            
+            # Update std with EMA (simplified)
+            deviation = abs(mean_motion - stats.historical_mean)
+            new_std = alpha * deviation + (1 - alpha) * stats.historical_std
+            
+            stats.historical_mean = new_mean
+            stats.historical_std = max(new_std, 0.1)  # Prevent zero std
+            stats.sample_count = n + 1
+        
+        # Track Z-score for pattern shift detection
+        if cluster_id not in self.z_score_history:
+            self.z_score_history[cluster_id] = ZScoreHistory(cluster_id=cluster_id)
+        
+        self.z_score_history[cluster_id].add_score(
+            datetime.now(),
+            score.components.anomaly_z_score,
+        )
+    
+    def check_pattern_shift(self, cluster_id: str) -> Optional[str]:
+        """
+        Check if cluster shows a sustained pattern shift.
+        
+        Args:
+            cluster_id: Cluster to check.
+            
+        Returns:
+            Alert message if pattern shift detected, None otherwise.
+        """
+        history = self.z_score_history.get(cluster_id)
+        if history is None:
+            return None
+        return history.check_pattern_shift()
     
     def analyze_cluster(
         self,
@@ -398,42 +548,86 @@ class ClusterAnalystAgent:
         patterns: List[str],
         anomalies: List[str],
     ) -> str:
-        """Generate human-readable summary."""
-        parts = []
+        """
+        Generate a meaningful, crisp yet rich summary of cluster activity.
         
-        # Activity level statement
-        activity_descriptions = {
-            "very_low": "very quiet with minimal activity",
-            "low": "relatively quiet",
-            "normal": "experiencing typical activity levels",
-            "high": "busier than usual",
-            "very_high": "experiencing high activity levels",
+        The summary should convey:
+        - Overall cluster state at a glance
+        - Key activity highlights
+        - Notable patterns or changes
+        - Any concerns requiring attention
+        """
+        summary_parts = []
+        
+        # PART 1: Activity State - concise headline
+        activity_states = {
+            "very_low": "quiet",
+            "low": "calm", 
+            "normal": "typical",
+            "high": "active",
+            "very_high": "busy",
         }
-        parts.append(
-            f"Cluster {cluster_id} is {activity_descriptions.get(activity_level, 'active')}."
-        )
+        state = activity_states.get(activity_level, "active")
         
-        # Entity summary
+        # PART 2: Entity highlights - what's happening
         if entity_counts:
-            top_entities = sorted(
-                entity_counts.items(),
-                key=lambda x: x[1],
-                reverse=True,
-            )[:3]
-            entity_str = ", ".join(
-                f"{count} {etype}" for etype, count in top_entities
-            )
-            parts.append(f"Primary observations: {entity_str}.")
+            total_observations = sum(entity_counts.values())
+            top_entities = sorted(entity_counts.items(), key=lambda x: x[1], reverse=True)[:3]
+            
+            if total_observations > 0:
+                # Calculate dominant entity percentage
+                top_entity, top_count = top_entities[0]
+                dominance = top_count / total_observations
+                
+                if dominance > 0.6:
+                    # One entity type dominates
+                    summary_parts.append(
+                        f"**{cluster_id}**: {state.capitalize()} period with {top_entity}-dominated activity "
+                        f"({total_observations} observations)."
+                    )
+                else:
+                    # Mixed activity
+                    entity_str = ", ".join(f"{e[0]}" for e in top_entities[:2])
+                    summary_parts.append(
+                        f"**{cluster_id}**: {state.capitalize()} with mixed activity "
+                        f"({entity_str}; {total_observations} total observations)."
+                    )
+            else:
+                summary_parts.append(f"**{cluster_id}**: {state.capitalize()}, no significant activity recorded.")
+        else:
+            summary_parts.append(f"**{cluster_id}**: {state.capitalize()} monitoring period, minimal detections.")
         
-        # Pattern highlights
+        # PART 3: Pattern insight - add value with pattern recognition
         if patterns:
-            parts.append(f"Notable pattern: {patterns[0]}")
+            # Find most interesting pattern
+            pattern_text = patterns[0]
+            # Extract the key insight without redundancy
+            if "concentrated" in pattern_text.lower():
+                summary_parts.append("Activity concentrated in specific zones.")
+            elif "primary entity" in pattern_text.lower():
+                # Skip - already covered in entity highlights
+                pass
+            else:
+                summary_parts.append(pattern_text.split("(")[0].strip() + ".")
         
-        # Anomaly warning
+        # PART 4: Anomaly alert - critical info last
         if anomalies:
-            parts.append(f"⚠️ Anomaly detected: {anomalies[0]}")
+            anomaly_text = anomalies[0]
+            if "significantly" in anomaly_text.lower():
+                # Activity deviation
+                if "higher" in anomaly_text.lower():
+                    summary_parts.append("⚠️ Activity above baseline - review recommended.")
+                else:
+                    summary_parts.append("⚠️ Activity below baseline - verify camera coverage.")
+            elif "unusual entity" in anomaly_text.lower():
+                summary_parts.append(f"⚠️ {anomaly_text}")
         
-        return " ".join(parts)
+        # PART 5: Pattern shift alert (if detected)
+        shift_alert = self.check_pattern_shift(cluster_id)
+        if shift_alert:
+            summary_parts.append(f"\n🔄 {shift_alert}")
+        
+        return " ".join(summary_parts)
     
     def _generate_recommendations(
         self,

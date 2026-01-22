@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..config import get_settings
 from ..state.global_state import get_global_state, ClusterPulse
+from ..utils.scoring import CompositeScore, SignificanceTag
 
 
 class SummaryType(str, Enum):
@@ -498,4 +499,109 @@ Rate threat level: NORMAL | ELEVATED | CONCERNING | CRITICAL"""
                     comparison["total_entities"][etype] = 0
                 comparison["total_entities"][etype] += entity.get("count", 1)
         
-        return comparison
+        return comparison    
+    def get_score_context_hints(
+        self,
+        score: Optional[CompositeScore],
+    ) -> List[str]:
+        """
+        Generate natural language hints based on composite score for prompt injection.
+        
+        Uses score components to guide summary generation:
+        - High Peak + Low Burst = "Sudden isolated event detected"
+        - High Peak + High Burst = "Sustained high activity"
+        - Anomalous Z-Score = "Pattern shift detected"
+        
+        Args:
+            score: CompositeScore from video processing.
+            
+        Returns:
+            List of context hints to inject into prompts.
+        """
+        if score is None:
+            return []
+        
+        hints = []
+        components = score.components
+        
+        # Analyze peak vs burst relationship
+        high_peak = components.peak_to_noise_ratio >= 3.0
+        low_burst = components.burst_density < 0.15
+        high_burst = components.burst_density >= 0.3
+        
+        if high_peak and low_burst:
+            hints.append(
+                "ACTIVITY HINT: Video shows a sudden isolated event - focus on identifying "
+                "the specific moment of significance rather than overall patterns."
+            )
+        elif high_peak and high_burst:
+            hints.append(
+                "ACTIVITY HINT: Video shows sustained high activity throughout - "
+                "summarize the overall pattern and any escalations."
+            )
+        elif SignificanceTag.QUIET in score.tags:
+            hints.append(
+                "ACTIVITY HINT: Video shows minimal activity (background noise level) - "
+                "note if this quietness is expected or unusual for the location."
+            )
+        
+        # Anomaly hints
+        if SignificanceTag.ANOMALOUS in score.tags:
+            z_score = components.anomaly_z_score
+            if z_score > 0:
+                hints.append(
+                    f"ANOMALY ALERT: Activity level is {abs(z_score):.1f} standard deviations "
+                    f"ABOVE the historical baseline for this location. Investigate potential causes."
+                )
+            else:
+                hints.append(
+                    f"ANOMALY ALERT: Activity level is {abs(z_score):.1f} standard deviations "
+                    f"BELOW the historical baseline for this location. Note unusual quietness."
+                )
+        
+        # Pattern shift hints
+        if SignificanceTag.PATTERN_SHIFT in score.tags:
+            hints.append(
+                "PATTERN SHIFT: This video may indicate a change in typical activity patterns. "
+                "Note any environmental or behavioral changes that could explain the shift."
+            )
+        
+        return hints
+    
+    def build_score_aware_prompt(
+        self,
+        summary_type: SummaryType,
+        cluster_pulse: Optional[str],
+        time_context: Dict[str, str],
+        score: Optional[CompositeScore] = None,
+        user_query: Optional[str] = None,
+    ) -> Tuple[str, str]:
+        """
+        Build prompts with score-aware context injection.
+        
+        Args:
+            summary_type: Type of summary.
+            cluster_pulse: Cluster context string.
+            time_context: Temporal context.
+            score: Optional composite score for context hints.
+            user_query: Optional specific user query.
+            
+        Returns:
+            Tuple of (system_prompt, user_prompt).
+        """
+        # Get base prompts
+        system_prompt, user_prompt = self.build_summary_prompt(
+            summary_type=summary_type,
+            cluster_pulse=cluster_pulse,
+            time_context=time_context,
+            user_query=user_query,
+        )
+        
+        # Inject score-aware hints
+        if score is not None:
+            hints = self.get_score_context_hints(score)
+            if hints:
+                hint_block = "\n\n".join(hints)
+                system_prompt = f"{system_prompt}\n\n{hint_block}"
+        
+        return system_prompt, user_prompt

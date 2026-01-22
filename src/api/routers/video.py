@@ -350,20 +350,35 @@ async def process_video(request: VideoProcessRequest) -> VideoProcessResponse:
 )
 async def get_video_status(video_id: str) -> VideoStatusResponse:
     """Check if a video has been processed and is available for analysis."""
-    if video_id not in _VIDEO_STORE:
+    # Check in-memory store first
+    if video_id in _VIDEO_STORE:
+        data = _VIDEO_STORE[video_id]
+        return VideoStatusResponse(
+            video_id=video_id,
+            exists=True,
+            cluster_id=data.get("cluster_id"),
+            camera_id=data.get("camera_id"),
+            keyframe_count=len(data.get("keyframes", [])),
+            has_azure_data=data.get("azure_result") is not None,
+        )
+    
+    # Check video registry (Azure-backed videos)
+    from ...storage.video_registry import get_video_entry
+    entry = get_video_entry(video_id)
+    
+    if not entry:
         return VideoStatusResponse(
             video_id=video_id,
             exists=False,
         )
     
-    data = _VIDEO_STORE[video_id]
     return VideoStatusResponse(
         video_id=video_id,
         exists=True,
-        cluster_id=data.get("cluster_id"),
-        camera_id=data.get("camera_id"),
-        keyframe_count=len(data.get("keyframes", [])),
-        has_azure_data=data.get("azure_result") is not None,
+        cluster_id=entry.get("cluster_id"),
+        camera_id=entry.get("camera_id"),
+        keyframe_count=entry.get("keyframe_count", 0),
+        has_azure_data=True,  # If in registry, it's in Azure
     )
 
 
@@ -373,14 +388,42 @@ async def get_video_status(video_id: str) -> VideoStatusResponse:
 )
 async def get_keyframes(video_id: str) -> Dict[str, Any]:
     """Get the list of keyframes for a processed video."""
-    if video_id not in _VIDEO_STORE:
+    # Try in-memory store first
+    if video_id in _VIDEO_STORE:
+        data = _VIDEO_STORE[video_id]
+        keyframes = data.get("keyframes", [])
+        
+        return {
+            "video_id": video_id,
+            "count": len(keyframes),
+            "keyframes": [
+                {
+                    "id": kf.get("id"),
+                    "timestamp": kf.get("timestamp"),
+                    "frame_index": kf.get("frame_index"),
+                    "stage": kf.get("stage"),
+                }
+                for kf in keyframes
+            ],
+        }
+    
+    # Fetch from Azure via retrieval service
+    from ...storage.retrieval import get_retrieval_service
+    from ...storage.video_registry import get_video_entry
+    
+    entry = get_video_entry(video_id)
+    if not entry:
         raise HTTPException(
             status_code=404,
-            detail=f"Video not found: {video_id}. Process the video first.",
+            detail=f"Video not found: {video_id}. Video may not be processed or uploaded to Azure.",
         )
     
-    data = _VIDEO_STORE[video_id]
-    keyframes = data.get("keyframes", [])
+    retrieval_service = get_retrieval_service()
+    keyframes = await retrieval_service.get_keyframes_for_video(
+        video_id,
+        cluster_id=entry.get("cluster_id"),
+        camera_id=entry.get("camera_id"),
+    )
     
     return {
         "video_id": video_id,
@@ -390,7 +433,7 @@ async def get_keyframes(video_id: str) -> Dict[str, Any]:
                 "id": kf.get("id"),
                 "timestamp": kf.get("timestamp"),
                 "frame_index": kf.get("frame_index"),
-                "stage": kf.get("stage"),
+                "stage": kf.get("stage", "unknown"),
             }
             for kf in keyframes
         ],
@@ -403,18 +446,51 @@ async def get_keyframes(video_id: str) -> Dict[str, Any]:
 )
 async def get_grids(video_id: str) -> Dict[str, Any]:
     """Get the grid stack information for a processed video."""
-    if video_id not in _VIDEO_STORE:
+    # Try in-memory store first
+    if video_id in _VIDEO_STORE:
+        data = _VIDEO_STORE[video_id]
+        grids = data.get("grids", [])
+        
+        return {
+            "video_id": video_id,
+            "grid_size": data.get("grid_size", 2),
+            "count": len(grids),
+            "grids": [g.to_dict() for g in grids],
+        }
+    
+    # For Azure-backed videos, we need to generate grids on-demand
+    from ...storage.retrieval import get_retrieval_service
+    from ...storage.video_registry import get_video_entry
+    
+    entry = get_video_entry(video_id)
+    if not entry:
         raise HTTPException(
             status_code=404,
-            detail=f"Video not found: {video_id}. Process the video first.",
+            detail=f"Video not found: {video_id}. Video may not be processed or uploaded to Azure.",
         )
     
-    data = _VIDEO_STORE[video_id]
-    grids = data.get("grids", [])
+    # Fetch keyframes and create grids
+    retrieval_service = get_retrieval_service()
+    keyframes = await retrieval_service.get_keyframes_for_video(
+        video_id,
+        cluster_id=entry.get("cluster_id"),
+        camera_id=entry.get("camera_id"),
+    )
+    
+    if not keyframes:
+        return {
+            "video_id": video_id,
+            "grid_size": 2,
+            "count": 0,
+            "grids": [],
+        }
+    
+    # Create grids using the grid stacker
+    grids = create_grid_stacks(keyframes, n=2)
     
     return {
         "video_id": video_id,
-        "grid_size": data.get("grid_size", 2),
+        "grid_size": 2,
         "count": len(grids),
         "grids": [g.to_dict() for g in grids],
     }
@@ -437,11 +513,37 @@ async def delete_video(video_id: str) -> Dict[str, Any]:
 
 
 # Internal function to get video data
-def get_video_data(video_id: str) -> Dict[str, Any]:
+async def get_video_data(video_id: str) -> Dict[str, Any]:
     """Get stored video data (for internal use by analysis endpoints)."""
-    if video_id not in _VIDEO_STORE:
+    # Check in-memory store first
+    if video_id in _VIDEO_STORE:
+        return _VIDEO_STORE[video_id]
+    
+    # Fetch from Azure via retrieval service
+    from ...storage.retrieval import get_retrieval_service
+    from ...storage.video_registry import get_video_entry
+    
+    entry = get_video_entry(video_id)
+    if not entry:
         raise HTTPException(
             status_code=404,
-            detail=f"Video not found: {video_id}. Process the video first using POST /video/process",
+            detail=f"Video not found: {video_id}. Video may not be processed or uploaded to Azure.",
         )
-    return _VIDEO_STORE[video_id]
+    
+    retrieval_service = get_retrieval_service()
+    keyframes = await retrieval_service.get_keyframes_for_video(
+        video_id,
+        cluster_id=entry.get("cluster_id"),
+        camera_id=entry.get("camera_id"),
+    )
+    
+    # Build video data structure compatible with analysis endpoints
+    video_data = {
+        "video_id": video_id,
+        "cluster_id": entry.get("cluster_id"),
+        "camera_id": entry.get("camera_id"),
+        "keyframes": keyframes,
+        "metadata": entry.get("metadata", {}),
+    }
+    
+    return video_data

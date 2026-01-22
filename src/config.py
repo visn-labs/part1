@@ -111,7 +111,5 @@ def get_settings() -> Settings:
     return Settings.load()
 
 
-# Default calibration for scoring
-DEFAULT_CALIBRATION = 0.0001
+__all__ = ["Settings", "get_settings"]
 
-__all__ = ["Settings", "get_settings", "DEFAULT_CALIBRATION"]
